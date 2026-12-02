@@ -107,6 +107,7 @@
     pendingAttachments: [],
     traceOpenOverrides: new Map(),
     sseConnected: false,
+    backendReachable: false,
     bootstrapped: false,
     modalTab: 'bot',
   };
@@ -1011,7 +1012,8 @@
     headerConnDotEl.classList.toggle('offline', !online);
     headerConnDotEl.title = badgeTitle;
 
-    sseStatusTextEl.textContent = state.sseConnected ? '' : (state.bootstrapped ? t('reconnecting') : '');
+    sseStatusTextEl.textContent =
+      state.sseConnected || state.backendReachable || !state.bootstrapped ? '' : t('reconnecting');
 
     if (state.standaloneUrl) {
       standaloneLinkEl.href = state.standaloneUrl;
@@ -3628,14 +3630,21 @@
     if (SIDECAR_TOKEN) {
       eventsUrl.searchParams.set('token', SIDECAR_TOKEN);
     }
-    eventSource = new EventSource(eventsUrl.href);
+    eventSource = new EventSource(eventsUrl.href, { withCredentials: true });
 
-    eventSource.onopen = () => {
+    const markSseAlive = () => {
+      const changed = !state.sseConnected || !state.backendReachable;
       state.sseConnected = true;
+      state.backendReachable = true;
       sseSuperseded = false;
       stopFallbackPoll();
-      renderConnectionStatus();
+      if (changed) {
+        renderConnectionStatus();
+      }
     };
+
+    eventSource.onopen = markSseAlive;
+    eventSource.addEventListener('ready', markSseAlive);
 
     eventSource.onerror = () => {
       state.sseConnected = false;
@@ -3669,6 +3678,7 @@
 
     eventNames.forEach((evName) => {
       eventSource.addEventListener(evName, (ev) => {
+        if (!state.sseConnected) markSseAlive();
         try {
           const parsed = JSON.parse(ev.data);
           handleSsePayload(evName, parsed);
@@ -3679,6 +3689,7 @@
     });
 
     eventSource.onmessage = (ev) => {
+      if (!state.sseConnected) markSseAlive();
       try {
         const parsed = JSON.parse(ev.data);
         if (parsed && parsed.event) {
@@ -3809,9 +3820,11 @@
     snapshotRefreshing = true;
     try {
       const data = await apiFetch('/api/bootstrap');
+      state.backendReachable = true;
       applyBootstrapData(data, { scrollToBottom: false });
     } catch {
-      // ignore
+      state.backendReachable = false;
+      renderConnectionStatus();
     } finally {
       snapshotRefreshing = false;
     }
@@ -3821,10 +3834,12 @@
     applyStaticChromeTranslations();
     try {
       const data = await apiFetch('/api/bootstrap');
+      state.backendReachable = true;
       applyBootstrapData(data, { scrollToBottom: true });
       scheduleSseAfterLoad();
     } catch (err) {
       state.bootstrapped = true;
+      state.backendReachable = false;
       state.acpAvailable = false;
       renderConnectionStatus();
       headerSubtitleEl.textContent = t('backendFailedSubtitle');

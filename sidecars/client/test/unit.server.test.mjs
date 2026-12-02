@@ -622,6 +622,7 @@ test('sse-hub.mjs enforces per-port client cap, evicts oldest, and broadcasts ev
     const c3 = makeMockClient(8790);
 
     hub.addClient(c1.req, c1.res);
+    assert.ok(c1.res.chunks.some((ch) => ch.includes('event: ready') && ch.includes('"ok":true')));
     hub.addClient(c2.req, c2.res);
     assert.equal(hub.clientCount(), 2);
 

@@ -4,7 +4,7 @@
  */
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
-const DEFAULT_MAX_CLIENTS_PER_PORT = 2;
+const DEFAULT_MAX_CLIENTS_PER_PORT = 6;
 
 export function createSseHub({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
@@ -111,7 +111,7 @@ export function createSseHub({
     }
 
     try {
-      res.write(': connected\n\n');
+      res.write('event: ready\ndata: {"ok":true}\n\n');
     } catch {
       cleanup();
     }

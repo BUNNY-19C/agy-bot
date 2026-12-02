@@ -301,7 +301,7 @@ export async function startServer(opts = {}) {
 
   const db = createDatabase(dataDir);
   const sseHub = createSseHub({
-    maxClientsPerPort: opts.maxSseClientsPerPort ?? 2,
+    maxClientsPerPort: opts.maxSseClientsPerPort ?? 6,
   });
 
   function getLocalLlmConfig() {
