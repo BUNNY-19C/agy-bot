@@ -6,7 +6,7 @@ A Telegram-style multi-agent IM workbench inside **Antigravity**, powered by **O
 
 Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL persistence) and native Antigravity Aux Pane Sidecar integration (`sidecars/client/sidecar.json`).
 
-![Agy Bot Light Mode Showcase — Multi-Agent Group Chat, Custom Avatars & Local Tool Workflow](./docs/images/ui-showcase.jpg)
+![Agy Bot Light Mode Showcase — Multi-Agent Group Chat, Custom Avatars & Local Tool Workflow](./docs/images/ui-showcase-en.jpg)
 
 > *Live Light Mode showcase: a 7-member team group with custom studio portraits generated via a local `gen-image` skill (85% ACP KV cache hit across 26 tool calls). Fresh installations start cleanly with only **Chief (CEO)** — specialists, avatars, and groups are created on demand.*
 
@@ -65,7 +65,14 @@ agy plugin install ~/.gemini/config/plugins/agy-bot
 
 ## Local OpenAI-Compatible Models
 
+![Local oMLX Model Running Live in Specialist Chat](./docs/images/ui-local-omlx-en.jpg)
+
+<details>
+<summary>Endpoint Settings Drawer</summary>
+
 ![Local OpenAI Endpoint Config](./docs/images/ui-local-llm.png)
+
+</details>
 
 1. Create or select any specialist bot, then open **Settings / Routing** in the top-right header (Chief stays on Official ACP).
 2. Under **Local OpenAI Endpoint Config**, click a preset (**oMLX :8000**, **LM Studio :1234**, **Ollama :11434**, or **Custom OpenAI API**), adjust the port/URL if needed, and optionally enter an API key.

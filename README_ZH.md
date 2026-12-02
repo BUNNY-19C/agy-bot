@@ -6,7 +6,7 @@
 
 纯原生 Node.js ESM（内置 `node:sqlite` WAL 持久化），**零第三方 npm 依赖**，通过 Antigravity 原生 Aux Pane Sidecar（`sidecars/client/sidecar.json`）挂载运行。
 
-![Agy Bot 浅色模式实拍：多 Bot 群聊、自定义头像与本地生图工作流](./docs/images/ui-showcase.jpg)
+![Agy Bot 浅色模式实拍：多 Bot 群聊、自定义头像与本地生图工作流](./docs/images/ui-showcase-zh.jpg)
 
 > *实机浅色模式（Light Mode）效果图：7 人「团队群」调用本机 `gen-image` 技能连跑 26 次工具、ACP 缓存命中率 85%，并自动将新生成的头像写入侧边栏与群组拼贴头像。默认初次安装仅包含 **首席执行官（CEO）** 一个角色，专员、头像与群聊均按需创建。*
 
@@ -63,7 +63,14 @@ agy plugin install ~/.gemini/config/plugins/agy-bot
 
 ## 本机 OpenAI 兼容模型配置
 
+![专员 Bot 实测接入本机 oMLX 模型](./docs/images/ui-local-omlx-zh.jpg)
+
+<details>
+<summary>本机端点配置抽屉</summary>
+
 ![本机 OpenAI 兼容端点配置](./docs/images/ui-local-llm.png)
+
+</details>
 
 1. 新建或选中任意专员 Bot，点击右上角 **档案/路由** 打开侧边抽屉（首席执行官默认锁定使用官方 ACP）。
 2. 在 **本机 OpenAI 兼容端点配置** 区域点击快捷预设（**oMLX :8000**、**LM Studio :1234**、**Ollama :11434** 或 **Custom OpenAI API**），按需修改端口或填写可选 API Key。
