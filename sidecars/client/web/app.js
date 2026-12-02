@@ -1808,21 +1808,29 @@
       restartSidecarBtn.disabled = true;
       restartSidecarBtn.classList.add('spinning');
       showToast(t('restartingToast'));
+      disconnectSse();
 
       let prevPid = null;
       let prevStartedAt = null;
       try {
-        const res = await apiFetch('/api/system/restart', { method: 'POST' });
+        const signal =
+          typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(5000)
+            : undefined;
+        const res = await apiFetch('/api/system/restart', {
+          method: 'POST',
+          ...(signal ? { signal } : {}),
+        });
         prevPid = res?.pid || null;
         prevStartedAt = res?.startedAt || null;
       } catch (err) {
         restartSidecarBtn.disabled = false;
         restartSidecarBtn.classList.remove('spinning');
         showToast(t('restartFailed', { msg: err.message }));
+        connectSse();
         return;
       }
 
-      disconnectSse();
       const deadline = Date.now() + 15000;
       const pollHealth = async () => {
         if (Date.now() > deadline) {
@@ -3615,6 +3623,10 @@
   function connectSse() {
     if (document.hidden) {
       disconnectSse();
+      return;
+    }
+
+    if (eventSource && eventSource.readyState === EventSource.OPEN) {
       return;
     }
 

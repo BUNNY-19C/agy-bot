@@ -4,7 +4,7 @@
  */
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
-const DEFAULT_MAX_CLIENTS_PER_PORT = 6;
+const DEFAULT_MAX_CLIENTS_PER_PORT = 2;
 
 export function createSseHub({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
@@ -24,6 +24,13 @@ export function createSseHub({
         if (!isResponseDead(res)) {
           res.write('event: superseded\ndata: {"reason":"max_clients"}\n\n');
           res.end();
+          const sock = res.socket;
+          if (sock && !sock.destroyed && typeof sock.destroy === 'function') {
+            const t = setTimeout(() => {
+              if (!sock.destroyed) sock.destroy();
+            }, 250);
+            if (typeof t.unref === 'function') t.unref();
+          }
         }
       } catch {
         // ignore write/end failures during eviction
