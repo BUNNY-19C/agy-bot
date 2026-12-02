@@ -6,19 +6,28 @@ A Telegram-style multi-agent IM workbench inside **Antigravity**, powered by **O
 
 Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL persistence) and native Antigravity Aux Pane Sidecar integration (`sidecars/client/sidecar.json`).
 
-![Agy Bot English UI](./docs/images/ui-en.png)
+![Agy Bot Light Mode Showcase — Multi-Agent Group Chat, Custom Avatars & Local Tool Workflow](./docs/images/ui-showcase.jpg)
 
-> *Demo workspace shown above with custom specialists and group chats. Fresh installations start cleanly with only **Chief (CEO)** — you can create specialists and groups anytime via chat or `+`.*
+> *Live Light Mode showcase: a 7-member team group with custom studio portraits generated via a local `gen-image` skill (85% ACP KV cache hit across 26 tool calls). Fresh installations start cleanly with only **Chief (CEO)** — specialists, avatars, and groups are created on demand.*
 
 ## Why Agy Bot
 
 - **Official Antigravity Models + Quota Freedom**: Reuse your existing Antigravity subscription models (`Gemini 4 Neon`, `Carbon`, `Hydrogen`, `Claude Opus / Sonnet`, etc.) directly inside your own multi-bot workspace.
 - **100% Antigravity ToS Compliant**: Runs strictly via unmodified official interfaces (`agy acp --stdio` + Antigravity Sidecar), binds strictly to `127.0.0.1`, performs zero OAuth token extraction, and never exposes an external model proxy.
-- **Privacy-First Local LLM Support**: Route specific bots (such as casual chat or sensitive local tasks) to your local OpenAI-compatible server (`oMLX`, `LM Studio`, `Ollama`) so private prompts never leave your machine.
-- **Clean CEO-First Onboarding**: Starts with a single **Chief (CEO)** orchestrator. Ask Chief directly in chat to spin up new specialists, create bots/groups via `+`, or configure parallel delegation across specialists.
-- **Manual Multi-Bot Group Chats**: Combine Chief and any created specialists into custom group channels with `@mention` routing.
+- **Warm Resident ACP + Idle Watchdog**: Reuses persistent in-memory ACP agent instances (zero CLI cold start) with an activity-resetting idle watchdog for long multi-step tool runs.
+- **Light & Dark Theme + Custom Bot Avatars**: Toggle Telegram Day/Night themes in the header and upload custom avatars (or accent colors) per bot and group.
+- **File & Image Attachments**: Attach files or images via the paperclip button or paste screenshots directly from clipboard; ACP bots inspect local paths via `read_file`, while local models receive inlined text/code excerpts.
+- **Privacy-First Local LLM Support**: Route specialist bots (such as casual chat or sensitive local tasks) to your local OpenAI-compatible server (`oMLX`, `LM Studio`, `Ollama`) so private prompts never leave your machine.
+- **Clean CEO-First Onboarding & Group Chats**: Starts with a single **Chief (CEO)** orchestrator. Ask Chief directly in chat to spin up new specialists, create bots/groups via `+`, or mention specific members (`@BotName`) inside multi-bot group channels.
 - **Interactive Tool Approval & Image Preview**: Approve or reject ACP tool calls inline in the chat pane, and preview generated local images full-screen via `/api/media` Lightbox.
 - **Bilingual UI (EN / 中文) & Extensible i18n**: Switch live between English and Chinese in the header (`EN / 中文`), with modular locale dictionaries in [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js).
+
+<details>
+<summary>Dark Mode Preview (English UI)</summary>
+
+![Agy Bot Dark Mode English UI](./docs/images/ui-en.png)
+
+</details>
 
 ## Architecture
 
@@ -91,6 +100,11 @@ Build a release archive and update `marketplace.json` SHA-256:
 ```bash
 node scripts/package-release.mjs --repo JerryXiong/agy-bot
 ```
+
+## Community
+
+- **GitHub Discussions**: [Questions, Ideas & Showcases](https://github.com/JerryXiong/agy-bot/discussions)
+- **Telegram Group**: [Join Agy-Bot Community](https://t.me/+OhK8Gws9NpgwNzU1)
 
 ## License
 

@@ -6,19 +6,28 @@
 
 纯原生 Node.js ESM（内置 `node:sqlite` WAL 持久化），**零第三方 npm 依赖**，通过 Antigravity 原生 Aux Pane Sidecar（`sidecars/client/sidecar.json`）挂载运行。
 
-![Agy Bot 中文界面](./docs/images/ui-zh.png)
+![Agy Bot 浅色模式实拍：多 Bot 群聊、自定义头像与本地生图工作流](./docs/images/ui-showcase.jpg)
 
-> *上图为组装完专员与群聊后的演示工作台；默认初次安装仅包含 **首席执行官（CEO）** 一个角色，专员和群聊均按需新建。*
+> *实机浅色模式（Light Mode）效果图：7 人「团队群」调用本机 `gen-image` 技能连跑 26 次工具、ACP 缓存命中率 85%，并自动将新生成的头像写入侧边栏与群组拼贴头像。默认初次安装仅包含 **首席执行官（CEO）** 一个角色，专员、头像与群聊均按需创建。*
 
 ## 核心特性
 
 - **顶级官方模型 + 额度自由**：直接复用本机已登录的 Antigravity 订阅模型（`Gemini 4 Neon` / `Carbon` / `Hydrogen`、`Claude Opus / Sonnet` 等），无需额外 API Key。
 - **严格遵守官方 ToS**：仅调用未修改的官方 `agy acp --stdio` 与 Sidecar 接口，仅监听 `127.0.0.1` 回环地址，不提取 OAuth Token，不对外充当模型中转代理。
-- **隐私对话纯本地跑**：任意角色均可一键切换至本机 OpenAI 兼容服务端点（`oMLX`、`LM Studio`、`Ollama`），闲聊与敏感信息数据不出本机。
-- **极简开箱，按需建团队**：初次安装默认只有 **首席执行官（CEO）** 一个角色。可直接在对话里让首席创建专员，或点击左上角 `+` 手动配置专员与思考深度；多个专员可由首席并行派单、自动汇总。
-- **自由创建多 Bot 群聊**：点击 `+` 切换到「新建群组」，自由勾选成员拉群开会，支持 `@专员名称` 精准接力发言。
-- **交互式权限审批 & 图片大图预览**：直接在对话流内确认或拒绝 ACP 工具调用权限；Bot 生成的本地图片支持侧边栏点击缩略图并全屏 Lightbox 放大查看。
+- **常驻 ACP 实例热复用 + 空闲看门狗**：后台常驻复用已创建的 ACP Agent 会话（免除 CLI 冷启动），并采用随工具与流式进展自动续期的空闲看门狗，长耗时生图/代码批处理不误杀。
+- **Light / Dark 亮暗切换 + 自定义 Bot 头像**：顶部栏支持日/月切换 Telegram 浅色与深色模式，可在任意 Bot 与群组的「档案/路由」上传自定义头像或配色。
+- **真文件与剪贴板截图附件**：支持点击回形针上传文件/图片或在输入框直接 `Cmd/Ctrl+V` 粘贴截图；ACP 专员直接用 `read_file` 看图读文件，本地模型自动内联文本/代码片段。
+- **隐私对话纯本地跑**：任意专员均可一键切换至本机 OpenAI 兼容服务端点（`oMLX`、`LM Studio`、`Ollama`），闲聊与敏感信息数据不出本机。
+- **极简开箱 & 自由拉群协作**：初次安装默认只有 **首席执行官（CEO）** 一个角色。可直接在对话里让首席创建专员，或点击 `+` 手动建专员与多人协同群聊（支持 `@专员名称` 精准接力发言）。
+- **交互式权限审批 & 图片大图预览**：直接在对话流内确认或拒绝 ACP 工具调用权限；生成的本地图片支持点击缩略图并全屏 Lightbox 放大查看。
 - **中英双语即时切换**：顶部栏支持 `EN / 中文` 一键切换，词条结构模块化存放在 [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js)，欢迎社区补充日语、葡语等更多语言。
+
+<details>
+<summary>深色模式（Dark Mode）预览</summary>
+
+![Agy Bot 深色模式界面](./docs/images/ui-en.png)
+
+</details>
 
 ## 架构总览
 
@@ -89,6 +98,11 @@ agy plugin validate . --strict
 ```bash
 node scripts/package-release.mjs --repo JerryXiong/agy-bot
 ```
+
+## 社区交流
+
+- **GitHub Discussions**：[问答、建议与玩法分享](https://github.com/JerryXiong/agy-bot/discussions)
+- **Telegram 交流群**：[点击加入 Agy-Bot 开源交流群](https://t.me/+OhK8Gws9NpgwNzU1)
 
 ## 开源协议
 
