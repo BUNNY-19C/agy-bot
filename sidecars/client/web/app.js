@@ -638,6 +638,8 @@
     if (
       entity.id === 'chief' &&
       (!entity.subtitle ||
+        entity.subtitle === 'Online · Team Router' ||
+        entity.subtitle === '在线 · 任务统筹' ||
         entity.subtitle === 'Online · Team Routing & Multi-Agent Coordinator' ||
         entity.subtitle.startsWith('在线 · 统领专员'))
     ) {

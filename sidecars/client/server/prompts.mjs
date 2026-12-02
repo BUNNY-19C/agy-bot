@@ -8,7 +8,7 @@ export const INITIAL_BOTS = [
     name: 'Chief',
     short: 'CE',
     role: 'Chief Orchestrator',
-    subtitle: 'Online · Team Routing & Multi-Agent Coordinator',
+    subtitle: 'Online · Team Router',
     color: '#5EB5F7',
     bg1: '#1E3A5F',
     bg2: '#0F223A',

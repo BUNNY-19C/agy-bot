@@ -44,7 +44,7 @@
       botThinking: '{name} thinking...',
       chiefDefaultName: 'Chief (CEO)',
       chiefDefaultRole: 'Chief Orchestrator',
-      chiefDefaultSubtitle: 'Online · Team Routing & Multi-Agent Coordinator',
+      chiefDefaultSubtitle: 'Online · Team Router',
       chiefWelcomeFallback: [
         'Welcome to Agy Bot. I am your Chief Orchestrator running on Antigravity Official ACP.',
         '',
@@ -259,7 +259,7 @@
       botThinking: '{name} 正在思考...',
       chiefDefaultName: '首席执行官',
       chiefDefaultRole: '总控管家',
-      chiefDefaultSubtitle: '在线 · 统领专员团队与任务路由中枢',
+      chiefDefaultSubtitle: '在线 · 任务统筹',
       chiefWelcomeFallback: [
         '欢迎使用 Agy Bot。我是运行在 Antigravity 官方 ACP 协议上的「首席执行官」。',
         '',

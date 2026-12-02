@@ -475,8 +475,14 @@ process.stdin.on('data', (chunk) => {
       (err) => err?.name === 'TimeoutError' && /timed out after 220ms/i.test(err.message)
     );
 
-    const logLines = (await fs.readFile(logFile, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
-    const cancelCount = logLines.filter((m) => m.method === 'session/cancel').length;
+    let cancelCount = 0;
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline) {
+      const logLines = (await fs.readFile(logFile, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+      cancelCount = logLines.filter((m) => m.method === 'session/cancel').length;
+      if (cancelCount >= 2) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
     assert.equal(cancelCount, 2);
   } finally {
     await client.close();
