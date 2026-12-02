@@ -67,6 +67,27 @@ agy plugin validate ~/.gemini/config/plugins/agy-bot --strict
 agy plugin install ~/.gemini/config/plugins/agy-bot
 ```
 
+## 无损升级（保留数据库与头像）
+
+插件代码目录（`~/.gemini/config/plugins/agy-bot/`）与用户数据目录（`~/.gemini/antigravity/sidecar_data/agy-bot/client/data/`，内含 `agy-bot.db`、`avatars/`、`uploads/`、`prompts/`）相互隔离，且启动时自动兼容迁移旧版表结构。
+
+- **通过 `git clone` 安装（最推荐）**：
+  ```bash
+  cd ~/.gemini/config/plugins/agy-bot && git pull
+  ```
+  拉取完成后在面板右上角点一下 **重启**，所有 Bot、聊天记录、自定义头像与本地模型配置均自动保留。
+- **通过 Release `.zip` 安装**：直接将新版压缩包解压覆盖到 `~/.gemini/config/plugins/agy-bot/`，随后点击 **重启** 即可。
+- **通过 `agy plugin uninstall` + `install` 重装**：先备份数据目录再卸载（建议先关闭/停止 sidecar 确保 SQLite WAL 落盘）：
+  ```bash
+  cp -a ~/.gemini/antigravity/sidecar_data/agy-bot/client/data /tmp/agy-bot-data-backup
+  agy plugin uninstall agy-bot
+  agy plugin install /path/to/agy-bot
+  # 若卸载清理了数据目录，将备份恢复回原位：
+  mkdir -p ~/.gemini/antigravity/sidecar_data/agy-bot/client
+  cp -a /tmp/agy-bot-data-backup ~/.gemini/antigravity/sidecar_data/agy-bot/client/data
+  rm -rf /tmp/agy-bot-data-backup
+  ```
+
 ## 本机 OpenAI 兼容模型配置
 
 ![专员 Bot 实测接入本机 oMLX 模型](./docs/images/ui-local-omlx-zh.png)

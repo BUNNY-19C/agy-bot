@@ -69,6 +69,27 @@ Enable **Agy Bot** in Antigravity Customizations (or ask the Antigravity agent `
 agy plugin install ~/.gemini/config/plugins/agy-bot
 ```
 
+## Updating (Preserving Your Data)
+
+Plugin code (`~/.gemini/config/plugins/agy-bot/`) and user data (`~/.gemini/antigravity/sidecar_data/agy-bot/client/data/` — containing `agy-bot.db`, `avatars/`, `uploads/`, and `prompts/`) are stored in separate directories. SQLite schema migrations run automatically on startup.
+
+- **Installed via `git clone` (recommended)**:
+  ```bash
+  cd ~/.gemini/config/plugins/agy-bot && git pull
+  ```
+  Then click **Restart** in the Agy Bot header. Your bots, chat history, avatars, and local LLM settings stay intact.
+- **Installed via Release `.zip`**: Unzip the new release archive directly over `~/.gemini/config/plugins/agy-bot/`, then click **Restart**.
+- **Reinstalling via `agy plugin uninstall` + `install`**: Back up your data folder before uninstalling (stop the sidecar first so SQLite WAL flushes cleanly):
+  ```bash
+  cp -a ~/.gemini/antigravity/sidecar_data/agy-bot/client/data /tmp/agy-bot-data-backup
+  agy plugin uninstall agy-bot
+  agy plugin install /path/to/agy-bot
+  # Restore if uninstall cleared sidecar data:
+  mkdir -p ~/.gemini/antigravity/sidecar_data/agy-bot/client
+  cp -a /tmp/agy-bot-data-backup ~/.gemini/antigravity/sidecar_data/agy-bot/client/data
+  rm -rf /tmp/agy-bot-data-backup
+  ```
+
 ## Local OpenAI-Compatible Models
 
 ![Local oMLX Model Running Live in Specialist Chat](./docs/images/ui-local-omlx-en.png)
