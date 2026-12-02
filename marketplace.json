@@ -33,7 +33,7 @@
       "source": {
         "type": "archive",
         "url": "https://github.com/JerryXiong/agy-bot/releases/download/v0.2.0/agy-bot-v0.2.0.zip",
-        "sha256": "<run-scripts-package-release-mjs>"
+        "sha256": "7dce5e3f4cc299873455a62b2f56212846f587257fa43a5cf4c7e51ebf41fe61"
       }
     }
   ]
