@@ -22,7 +22,7 @@ import {
 } from '../server/prompts.mjs';
 import { createDatabase, normalizeEngineKind } from '../server/db.mjs';
 import { parseActionBlocks, parseCreateBotIntent } from '../server/orchestrator.mjs';
-import { mapAcpModelId, resolveAcpBinary } from '../server/engine-acp.mjs';
+import { createAcpClient, mapAcpModelId, resolveAcpBinary } from '../server/engine-acp.mjs';
 import {
   isLocalWebSearchAvailable,
   normalizeLocalBaseUrl,
@@ -143,6 +143,20 @@ test('db.mjs normalizes engines, persists settings, manages group members, and c
     // Trying to inject a group ID into members is stripped
     const updatedGrp = db.updateBot('grp_1', { members: ['chief', 'coder', 'grp_1'] });
     assert.deepEqual(updatedGrp.members, ['chief', 'coder']);
+    assert.equal(updatedGrp.role, '2 members');
+    assert.equal(updatedGrp.subtitle, '2 members');
+
+    // Stale auto-count subtitle (e.g., "4 members" or "4位成员") syncs on member change,
+    // while genuine custom descriptions are preserved.
+    db.updateBot('grp_1', { subtitle: '4位成员' });
+    const syncedFromZh = db.updateBot('grp_1', { members: ['chief'] });
+    assert.equal(syncedFromZh.role, '1 members');
+    assert.equal(syncedFromZh.subtitle, '1 members');
+
+    db.updateBot('grp_1', { subtitle: 'Custom Channel Description' });
+    const keptCustom = db.updateBot('grp_1', { members: ['chief', 'coder'] });
+    assert.equal(keptCustom.role, '2 members');
+    assert.equal(keptCustom.subtitle, 'Custom Channel Description');
 
     // Chief cannot be deleted; deleting specialist removes it from groups cleanly
     assert.equal(db.deleteBot('chief'), false);
@@ -275,6 +289,197 @@ test('engine-acp.mjs resolves binary across platforms and maps model aliases', a
     assert.equal(resolveAcpBinary({ PATH: posixDir }, 'linux'), posixBin);
     assert.equal(resolveAcpBinary({ PATH: winDir }, 'win32'), winExe);
   } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('engine-acp.mjs idle watchdog resets on activity & permissions while enforcing stall & maxTurnMs caps', async () => {
+  const tmpDir = await createTempDir('agy-bot-acp-watchdog-');
+  const mockAcpBin = path.join(tmpDir, 'mock-acp-watchdog.mjs');
+  const logFile = path.join(tmpDir, 'acp-watchdog.jsonl');
+
+  await fs.writeFile(
+    mockAcpBin,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+const logPath = ${JSON.stringify(logFile)};
+const record = (obj) => fs.appendFileSync(logPath, JSON.stringify(obj) + '\\n');
+let buf = '';
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let permSeq = 10;
+const pendingPerm = new Map();
+const activeIntervals = new Map();
+const activePrompts = new Map();
+
+process.stdin.on('data', (chunk) => {
+  buf += chunk.toString();
+  let idx;
+  while ((idx = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    record(msg);
+
+    if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === 'session/new') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-wd-1' } });
+    } else if (msg.method === 'session/set_model' || msg.method === 'session/set_mode') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    } else if (msg.method === 'session/prompt') {
+      const sid = msg.params.sessionId;
+      const text = msg.params.prompt?.[0]?.text || '';
+      activePrompts.set(sid, msg.id);
+
+      if (text === 'PERIODIC_UPDATES') {
+        const events = [
+          { delay: 65, update: { sessionUpdate: 'agent_thought_chunk', content: { text: 'plan ' } } },
+          { delay: 130, update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'run_command', status: 'in_progress' } },
+          { delay: 195, update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' } },
+          { delay: 260, update: { sessionUpdate: 'usage_update', used: 42 } },
+          { delay: 325, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'All done.' } } },
+        ];
+        for (const ev of events) {
+          setTimeout(() => {
+            if (activePrompts.get(sid) === msg.id) {
+              send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: ev.update } });
+            }
+          }, ev.delay);
+        }
+        setTimeout(() => {
+          if (activePrompts.get(sid) === msg.id) {
+            activePrompts.delete(sid);
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          }
+        }, 350);
+      } else if (text === 'PERMISSION_WAIT') {
+        const permId = ++permSeq;
+        pendingPerm.set(permId, { promptId: msg.id, sid });
+        setTimeout(() => {
+          send({
+            jsonrpc: '2.0',
+            id: permId,
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: { toolCallId: 'tc_p', name: 'run_command' },
+              options: [{ optionId: 'allow_once', kind: 'allow_once' }],
+            },
+          });
+        }, 40);
+      } else if (text === 'ENDLESS_CHUNKS') {
+        const timer = setInterval(() => {
+          if (activePrompts.get(sid) !== msg.id) {
+            clearInterval(timer);
+            return;
+          }
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'tick ' } } },
+          });
+        }, 55);
+        activeIntervals.set(sid, timer);
+      }
+      // STALL_FOREVER leaves activePrompts pending with zero updates
+    } else if (msg.method === 'session/cancel') {
+      const sid = msg.params?.sessionId;
+      const iv = activeIntervals.get(sid);
+      if (iv) {
+        clearInterval(iv);
+        activeIntervals.delete(sid);
+      }
+      const promptId = activePrompts.get(sid);
+      if (promptId) {
+        activePrompts.delete(sid);
+        send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'cancelled' } });
+      }
+    } else if (msg.id && pendingPerm.has(msg.id)) {
+      const { promptId, sid } = pendingPerm.get(msg.id);
+      pendingPerm.delete(msg.id);
+      setTimeout(() => {
+        if (activePrompts.get(sid) === promptId) {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'After perm.' } } },
+          });
+          activePrompts.delete(sid);
+          send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+        }
+      }, 65);
+    }
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const client = createAcpClient({ bin: mockAcpBin, args: [] });
+  try {
+    // 1. Total runtime ~350ms > idleTimeoutMs=120ms succeeds when updates keep arriving
+    const okPeriodic = await client.runTurn({
+      bot: { id: 'b1', name: 'B1', model: 'flash' },
+      userPrompt: 'PERIODIC_UPDATES',
+      idleTimeoutMs: 120,
+      maxTurnMs: 2000,
+    });
+    assert.equal(okPeriodic.text, 'All done.');
+    assert.equal(okPeriodic.thinking, 'plan');
+    assert.equal(okPeriodic.completedToolCount, 1);
+    assert.equal(okPeriodic.usage?.inputTokens, 42);
+
+    // 2. Backward-compatible timeoutMs acts as idleTimeoutMs
+    const okCompat = await client.runTurn({
+      bot: { id: 'b1', name: 'B1', model: 'flash' },
+      userPrompt: 'PERIODIC_UPDATES',
+      timeoutMs: 120,
+    });
+    assert.equal(okCompat.text, 'All done.');
+
+    // 3. Slow interactive permission (> idleTimeoutMs) pauses idle timer and resumes cleanly
+    const okPerm = await client.runTurn({
+      bot: { id: 'b1', name: 'B1', model: 'flash' },
+      userPrompt: 'PERMISSION_WAIT',
+      idleTimeoutMs: 120,
+      maxTurnMs: 2000,
+      onPermissionRequest: async ({ options }) => {
+        await new Promise((r) => setTimeout(r, 180));
+        return { optionId: options[0].optionId };
+      },
+    });
+    assert.equal(okPerm.text, 'After perm.');
+
+    // 4. True stall with no updates triggers idle timeout and sends session/cancel
+    await assert.rejects(
+      () =>
+        client.runTurn({
+          bot: { id: 'b1', name: 'B1', model: 'flash' },
+          userPrompt: 'STALL_FOREVER',
+          idleTimeoutMs: 110,
+          maxTurnMs: 2000,
+        }),
+      (err) => err?.name === 'TimeoutError' && /stalled/i.test(err.message)
+    );
+
+    // 5. Continuous activity exceeding maxTurnMs still hits hard wall-clock cap
+    await assert.rejects(
+      () =>
+        client.runTurn({
+          bot: { id: 'b1', name: 'B1', model: 'flash' },
+          userPrompt: 'ENDLESS_CHUNKS',
+          idleTimeoutMs: 120,
+          maxTurnMs: 220,
+        }),
+      (err) => err?.name === 'TimeoutError' && /timed out after 220ms/i.test(err.message)
+    );
+
+    const logLines = (await fs.readFile(logFile, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    const cancelCount = logLines.filter((m) => m.method === 'session/cancel').length;
+    assert.equal(cancelCount, 2);
+  } finally {
+    await client.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

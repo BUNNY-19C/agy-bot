@@ -157,6 +157,7 @@ test('Fresh install seeds ONLY Chief, normalizes engines, serves static assets, 
     assert.equal(health.status, 200);
     assert.equal(health.body.ok, true);
     assert.equal(health.body.mockEngine, true);
+    assert.equal(health.body.uiTheme, 'dark');
 
     for (const staticPath of ['/', '/styles.css', '/i18n.js', '/app.js', '/logo.svg', '/favicon.ico']) {
       const res = await fetch(`${baseUrl}${staticPath}`);
@@ -166,6 +167,7 @@ test('Fresh install seeds ONLY Chief, normalizes engines, serves static assets, 
 
     const boot = await apiJson(baseUrl, '/api/bootstrap');
     assert.equal(boot.status, 200);
+    assert.equal(boot.body.uiTheme, 'dark');
     assert.equal(boot.body.entities.length, 1);
     assert.equal(boot.body.entities[0].id, 'chief');
     assert.equal(boot.body.entities[0].kind, 'chief');
@@ -297,6 +299,26 @@ test('Chief dynamic bot creation (EN + ZH), parallel delegation without default 
     });
     assert.equal(patchGrp.status, 200);
     assert.equal(patchGrp.body.entity.members.length, 3);
+    assert.equal(patchGrp.body.entity.role, '3 members');
+    assert.equal(patchGrp.body.entity.subtitle, 'Architecture & Reviews');
+
+    // Group with stale auto-count subtitle ("4 members") syncs when members change
+    const autoGrpRes = await apiJson(baseUrl, '/api/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Team Auto', members: ['chief', coderId] }),
+    });
+    assert.equal(autoGrpRes.status, 201);
+    const autoGrpId = autoGrpRes.body.entity.id;
+    assert.equal(autoGrpRes.body.entity.subtitle, '2 members');
+    srv.db.updateBot(autoGrpId, { subtitle: '4 members' });
+    const patchAutoGrp = await apiJson(baseUrl, `/api/bots/${encodeURIComponent(autoGrpId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ members: ['chief', coderId, reviewerId] }),
+    });
+    assert.equal(patchAutoGrp.status, 200);
+    assert.equal(patchAutoGrp.body.entity.role, '3 members');
+    assert.equal(patchAutoGrp.body.entity.subtitle, '3 members');
+    await apiJson(baseUrl, `/api/bots/${encodeURIComponent(autoGrpId)}`, { method: 'DELETE' });
 
     const grpMsg = await apiJson(baseUrl, `/api/threads/${encodeURIComponent(grpId)}/messages`, {
       method: 'POST',
@@ -879,8 +901,34 @@ test('Model switch auto-resets bound session, /reset clears thread, CC ingest up
       body: JSON.stringify({ lang: 'zh' }),
     });
     assert.equal(langRes.status, 200);
+
+    // 5. Theme preference validates input, broadcasts SSE, and persists across bootstrap & health
+    const badThemeRes = await apiJson(baseUrl, '/api/settings/theme', {
+      method: 'POST',
+      body: JSON.stringify({ theme: 'solarized' }),
+    });
+    assert.equal(badThemeRes.status, 400);
+
+    const themeRes = await apiJson(baseUrl, '/api/settings/theme', {
+      method: 'POST',
+      body: JSON.stringify({ theme: 'light' }),
+    });
+    assert.equal(themeRes.status, 200);
+    assert.equal(themeRes.body.ok, true);
+    assert.equal(themeRes.body.theme, 'light');
+
+    await sse.waitFor(
+      (e) => e.event === 'theme_updated' && e.data.theme === 'light',
+      4000,
+      'theme_updated event'
+    );
+
     const bootAfter = await apiJson(baseUrl, '/api/bootstrap');
     assert.equal(bootAfter.body.uiLang, 'zh');
+    assert.equal(bootAfter.body.uiTheme, 'light');
+
+    const healthAfter = await apiJson(baseUrl, '/api/health');
+    assert.equal(healthAfter.body.uiTheme, 'light');
   } finally {
     sse.close();
     await srv.close();

@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Agy Bot</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+  <script>
+    try {
+      var savedTheme = window.localStorage && window.localStorage.getItem('agy_bot_theme');
+      document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
+    } catch (e) {
+      document.documentElement.dataset.theme = 'dark';
+    }
+  </script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -21,6 +29,15 @@
           <span>Agy Bot</span>
         </div>
         <div class="roster-top-actions">
+          <button type="button" id="theme-toggle-btn" class="icon-btn theme-toggle-btn" title="Switch to Light mode" aria-label="Switch to Light mode" aria-pressed="false">
+            <svg class="theme-icon-sun" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="3.4" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M10 2.6V4.4M10 15.6V17.4M2.6 10H4.4M15.6 10H17.4M4.8 4.8L6.1 6.1M13.9 13.9L15.2 15.2M15.2 4.8L13.9 6.1M6.1 13.9L4.8 15.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <svg class="theme-icon-moon" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+              <path d="M15.8 12.6A6.4 6.4 0 0 1 7.4 4.2A6.5 6.5 0 1 0 15.8 12.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+            </svg>
+          </button>
           <button type="button" id="lang-toggle-btn" class="lang-toggle-btn" title="Switch UI language (EN / 中文)">EN / 中文</button>
           <button type="button" id="toggle-search-btn" class="icon-btn" title="Search" aria-label="Search">
             <svg viewBox="0 0 20 20" width="16" height="16" fill="none">

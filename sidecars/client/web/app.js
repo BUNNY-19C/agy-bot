@@ -72,6 +72,7 @@
   ];
 
   const LAST_ACTIVE_STORAGE_KEY = 'agy_bot_last_active_id';
+  const THEME_STORAGE_KEY = 'agy_bot_theme';
   const ACP_MODEL_LABELS = new Map(
     ACP_MODEL_GROUPS.flatMap((g) => g.options.map((o) => [o.value, o.label]))
   );
@@ -81,6 +82,7 @@
     messagesByThread: Object.create(null),
     loadedThreads: new Set(),
     activeId: 'chief',
+    theme: 'dark',
     editMode: false,
     searchQuery: '',
     inspectorOpen: false,
@@ -123,6 +125,7 @@
   const rosterScrim = document.getElementById('roster-scrim');
   const rosterListEl = document.getElementById('roster-list');
   const editRosterBtn = document.getElementById('edit-roster-btn');
+  const themeToggleBtn = document.getElementById('theme-toggle-btn');
   const langToggleBtn = document.getElementById('lang-toggle-btn');
   const toggleSearchBtn = document.getElementById('toggle-search-btn');
   const rosterSearchWrap = document.getElementById('roster-search-wrap');
@@ -596,14 +599,41 @@
 
   function getDisplayRole(entity) {
     if (!entity) return '';
+    if (entity.kind === 'group') {
+      const count = Array.isArray(entity.members) ? entity.members.length : 0;
+      return t('groupMemberCount', { n: count });
+    }
     if (entity.id === 'chief' && (entity.role === 'Chief Orchestrator' || entity.role === '总控管家')) {
       return t('chiefDefaultRole');
     }
     return entity.role || '';
   }
 
+  function formatGroupMembersSummary(entity) {
+    const memberIds = Array.isArray(entity?.members) ? entity.members : [];
+    const names = memberIds
+      .map((mid) => {
+        const m = getEntity(mid);
+        return m ? getDisplayName(m) : '';
+      })
+      .filter(Boolean);
+    if (!names.length) return '';
+    const maxShow = 4;
+    const head = names.slice(0, maxShow).join(', ');
+    const extra = names.length - maxShow;
+    return extra > 0 ? `${head} +${extra}` : head;
+  }
+
   function getDisplaySubtitle(entity) {
     if (!entity) return '';
+    if (entity.kind === 'group') {
+      const membersText = formatGroupMembersSummary(entity);
+      const rawSub = String(entity.subtitle || '').trim();
+      const isStaleCountSubtitle = /^\d+\s*(members?|位成员)$/i.test(rawSub);
+      const customDesc = rawSub && !isStaleCountSubtitle ? rawSub : '';
+      if (membersText && customDesc) return `${membersText} · ${customDesc}`;
+      return membersText || customDesc || '';
+    }
     if (
       entity.id === 'chief' &&
       (!entity.subtitle ||
@@ -841,9 +871,53 @@
     return `<div class="avatar-circle ${sizeClass}">${buildBotAvatarInnerHtml(entity)}</div>`;
   }
 
+  // --- Theme Management ---
+  function normalizeTheme(raw) {
+    return raw === 'light' ? 'light' : 'dark';
+  }
+
+  function detectInitialTheme() {
+    try {
+      const fromDom = document.documentElement?.dataset?.theme;
+      if (fromDom === 'light' || fromDom === 'dark') return fromDom;
+      const saved = window.localStorage?.getItem(THEME_STORAGE_KEY);
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'dark';
+  }
+
+  function syncThemeToggleBtn() {
+    if (!themeToggleBtn) return;
+    const isLight = state.theme === 'light';
+    const title = isLight ? t('themeToggleDarkTitle') : t('themeToggleLightTitle');
+    themeToggleBtn.title = title;
+    themeToggleBtn.setAttribute('aria-label', title);
+    themeToggleBtn.setAttribute('aria-pressed', String(isLight));
+  }
+
+  function applyTheme(nextTheme, { persistLocal = true } = {}) {
+    const theme = normalizeTheme(nextTheme);
+    state.theme = theme;
+    if (document.documentElement) {
+      document.documentElement.dataset.theme = theme;
+    }
+    if (persistLocal) {
+      try {
+        window.localStorage?.setItem(THEME_STORAGE_KEY, theme);
+      } catch {
+        // ignore storage errors
+      }
+    }
+    syncThemeToggleBtn();
+    return theme;
+  }
+
   // --- Static Chrome i18n Sync ---
   function applyStaticChromeTranslations() {
     editRosterBtn.textContent = state.editMode ? t('done') : t('edit');
+    syncThemeToggleBtn();
     langToggleBtn.textContent = getLocale() === 'zh' ? '中文 / EN' : 'EN / 中文';
     langToggleBtn.title = t('langSwitchTitle');
     toggleSearchBtn.title = t('searchAria');
@@ -926,14 +1000,16 @@
       : state.acpAvailable
         ? t('acpReady')
         : t('acpOffline');
+    const badgeTitle = state.acpAvailable && !state.mockEngine ? t('acpReadyTitle') : label;
 
     engineStatusBadgeEl.classList.toggle('online', online);
     engineStatusBadgeEl.classList.toggle('offline', !online);
+    engineStatusBadgeEl.title = badgeTitle;
     engineStatusTextEl.textContent = label;
 
     headerConnDotEl.classList.toggle('online', online);
     headerConnDotEl.classList.toggle('offline', !online);
-    headerConnDotEl.title = label;
+    headerConnDotEl.title = badgeTitle;
 
     sseStatusTextEl.textContent = state.sseConnected ? '' : (state.bootstrapped ? t('reconnecting') : '');
 
@@ -1010,10 +1086,11 @@
     }
   }
 
-  function buildReasoningStepsHtml(reasoning, { isLive = false } = {}) {
+  function buildReasoningStepsHtml(reasoning, { isLive = false, waitingText = '' } = {}) {
     const steps = Array.isArray(reasoning?.steps) ? reasoning.steps : [];
     const fallbackThinking = String(reasoning?.thinking || '').trim();
     const fallbackTools = Array.isArray(reasoning?.toolCalls) ? reasoning.toolCalls : [];
+    const resolvedWaiting = waitingText || t('thinkingWaiting');
 
     if (steps.length > 0) {
       return (
@@ -1035,7 +1112,7 @@
             `;
           })
           .filter(Boolean)
-          .join('') || (isLive ? `<div class="reasoning-waiting">${escapeHtml(t('thinkingWaiting'))}</div>` : '')
+          .join('') || (isLive ? `<div class="reasoning-waiting">${escapeHtml(resolvedWaiting)}</div>` : '')
       );
     }
 
@@ -1053,12 +1130,12 @@
     }
 
     if (isLive) {
-      return `<div class="reasoning-waiting">${escapeHtml(t('thinkingWaiting'))}</div>`;
+      return `<div class="reasoning-waiting">${escapeHtml(resolvedWaiting)}</div>`;
     }
     return '';
   }
 
-  function buildReasoningPanelHtml({ key, reasoning, isLive = false, isOpen = false, startedAt = 0 }) {
+  function buildReasoningPanelHtml({ key, reasoning, isLive = false, isOpen = false, startedAt = 0, waitingText = '' }) {
     const steps = Array.isArray(reasoning?.steps) ? reasoning.steps : [];
     const toolCalls = Array.isArray(reasoning?.toolCalls) ? reasoning.toolCalls : [];
     const stepCount = steps.length;
@@ -1078,7 +1155,7 @@
           : '';
 
     const titleText = isLive ? t('thinkingLive') : t('thinkingDone');
-    const bodyHtml = buildReasoningStepsHtml(reasoning, { isLive });
+    const bodyHtml = buildReasoningStepsHtml(reasoning, { isLive, waitingText });
 
     return `
       <div class="reasoning-panel ${isLive ? 'live' : ''}" data-reasoning-key="${escapeHtml(key)}">
@@ -1121,6 +1198,14 @@
       lastMsg && lastMsg.role === 'bot' && parseMeta(lastMsg.meta).streaming === true
     );
     const partialClean = hasStreamingBubble ? '' : stripStreamingActionPrefix(activeRun.partialText || '');
+    const targetBot = sender && sender.kind !== 'group' ? sender : entity;
+    const isWarmAcp = Boolean(
+      targetBot &&
+        targetBot.kind !== 'group' &&
+        normalizeEngine(targetBot.engine) === 'acp' &&
+        String(targetBot.agyConversationId || '').trim()
+    );
+    const waitingText = isWarmAcp ? t('thinkingWaitingWarm') : t('thinkingWaiting');
 
     const panelHtml = buildReasoningPanelHtml({
       key,
@@ -1134,6 +1219,7 @@
       isLive: true,
       isOpen,
       startedAt: activeRun.startedAt || Date.now(),
+      waitingText,
     });
 
     const row = existingRow || document.createElement('div');
@@ -1407,6 +1493,8 @@
       renderScenarioBar();
       renderMessageFeed(true);
       renderRunStatusBanner();
+    } else {
+      renderChatHeader();
     }
     renderRoster();
     if (state.inspectorOpen) renderInspector();
@@ -1418,6 +1506,17 @@
     editRosterBtn.textContent = state.editMode ? t('done') : t('edit');
     renderRoster();
   });
+
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => {
+      const next = state.theme === 'light' ? 'dark' : 'light';
+      applyTheme(next);
+      apiFetch('/api/settings/theme', {
+        method: 'POST',
+        body: JSON.stringify({ theme: next }),
+      }).catch(() => {});
+    });
+  }
 
   if (langToggleBtn) {
     langToggleBtn.addEventListener('click', async () => {
@@ -1467,11 +1566,9 @@
     }
 
     if (entity.kind === 'group') {
-      const memberCount = Array.isArray(entity.members) ? entity.members.length : 0;
-      headerModelPillEl.textContent =
-        memberCount > 0 ? t('modelPillGroup', { n: memberCount }) : t('modelPillGroupEmpty');
-      headerModelPillEl.className = 'header-model-pill group';
-      headerModelPillEl.title = t('modelPillGroupTitle');
+      headerModelPillEl.className = 'header-model-pill hidden';
+      headerModelPillEl.textContent = '';
+      headerModelPillEl.removeAttribute('title');
       return;
     }
 
@@ -3296,6 +3393,14 @@
   function handleSsePayload(eventName, payload) {
     if (!payload || typeof payload !== 'object') return;
 
+    if (eventName === 'theme_updated') {
+      const nextTheme = payload.theme;
+      if (nextTheme === 'light' || nextTheme === 'dark') {
+        applyTheme(nextTheme);
+      }
+      return;
+    }
+
     if (eventName === 'local_settings_updated') {
       state.localSettings = {
         preset: payload.preset || 'omlx',
@@ -3558,6 +3663,7 @@
       'permission_request',
       'permission_resolved',
       'local_settings_updated',
+      'theme_updated',
       'run_status',
     ];
 
@@ -3622,6 +3728,9 @@
     state.acpModels = Array.isArray(data.acpModels) ? data.acpModels : [];
     state.mockEngine = Boolean(data.mockEngine);
     state.standaloneUrl = data.standaloneUrl || null;
+    if (data.uiTheme === 'light' || data.uiTheme === 'dark') {
+      applyTheme(data.uiTheme);
+    }
 
     if (data.localSettings) {
       state.localSettings = {
@@ -3744,5 +3853,6 @@
     stopFallbackPoll();
   });
 
+  applyTheme(detectInitialTheme(), { persistLocal: false });
   bootstrap();
 })();

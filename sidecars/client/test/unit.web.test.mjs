@@ -61,8 +61,12 @@ test('i18n.js LOCALES.en and LOCALES.zh have 100% key and placeholder parity', a
   i18n.setLocale('zh');
   assert.equal(i18n.getLocale(), 'zh');
   assert.match(i18n.t('removedToast', { name: '技术官' }), /技术官/);
+  assert.match(i18n.t('thinkingWaitingWarm'), /免冷启动/);
+  assert.match(i18n.t('groupMemberCount', { n: 7 }), /7 位成员/);
   i18n.setLocale('en');
   assert.match(i18n.t('removedToast', { name: 'Coder' }), /Coder/);
+  assert.match(i18n.t('thinkingWaitingWarm'), /Reusing warm ACP agent \(no cold start\)/);
+  assert.match(i18n.t('groupMemberCount', { n: 7 }), /7 members/);
 });
 
 test('web/index.html, web/app.js, and web/styles.css share consistent IDs and CSS classes', async () => {
@@ -104,6 +108,7 @@ test('web/index.html, web/app.js, and web/styles.css share consistent IDs and CS
     'composer-att-chip',
     'msg-file-chip',
     'lang-toggle-btn',
+    'theme-toggle-btn',
     'modal-tabs',
     'modal-tab-btn',
     'member-check-list',
@@ -123,6 +128,15 @@ test('web/index.html, web/app.js, and web/styles.css share consistent IDs and CS
   // Ensure stale broken class names are never reintroduced
   assert.ok(!appJs.includes('group-mini-tile'));
   assert.ok(!appJs.includes('group-grid-avatar'));
+
+  // Theme support & warm ACP / group header contracts
+  assert.match(stylesCss, /:root\[data-theme=["']light["']\]/);
+  assert.ok(appJs.includes('agy_bot_theme'));
+  assert.ok(appJs.includes('/api/settings/theme'));
+  assert.ok(appJs.includes('theme_updated'));
+  assert.ok(appJs.includes('data.uiTheme'));
+  assert.ok(appJs.includes('thinkingWaitingWarm'));
+  assert.ok(appJs.includes('agyConversationId'));
 });
 
 test('plugin manifests and codebase contain zero hardcoded secrets or personal traces', async () => {

@@ -498,6 +498,7 @@ export async function startServer(opts = {}) {
           standalonePort: secondaryPort || null,
           standaloneUrl: getStandaloneUrl(),
           sseClients: sseHub.clientCount(),
+          uiTheme: db.getSetting('ui_theme', 'dark'),
           activeRunsCount: orchestrator.getActiveRuns().length,
           pendingPermissionsCount: orchestrator.getPendingPermissions().length,
         });
@@ -597,6 +598,20 @@ export async function startServer(opts = {}) {
         return;
       }
 
+      // POST /api/settings/theme
+      if (method === 'POST' && pathname === '/api/settings/theme') {
+        const body = await readJsonBody(req);
+        const theme = typeof body?.theme === 'string' ? body.theme.trim().toLowerCase() : '';
+        if (theme !== 'dark' && theme !== 'light') {
+          sendJson(res, 400, { error: "Theme must be 'dark' or 'light'" });
+          return;
+        }
+        db.setSetting('ui_theme', theme);
+        sseHub.broadcast('theme_updated', { theme });
+        sendJson(res, 200, { ok: true, theme });
+        return;
+      }
+
       // GET /api/local/models (and alias /api/omlx/models)
       if (method === 'GET' && (pathname === '/api/local/models' || pathname === '/api/omlx/models')) {
         const localModels = await listLocalModels({ config: getLocalLlmConfig() });
@@ -626,6 +641,7 @@ export async function startServer(opts = {}) {
           localLlm,
           omlx: localLlm,
           uiLang: db.getSetting('ui_lang', null),
+          uiTheme: db.getSetting('ui_theme', 'dark'),
           mockEngine,
           standaloneUrl: getStandaloneUrl(),
           activeRuns: orchestrator.getActiveRuns(),
@@ -904,9 +920,6 @@ export async function startServer(opts = {}) {
           if (patch.role !== undefined && patch.subtitle === undefined && existing.kind === 'bot') {
             const isZh = db.getSetting('ui_lang', 'en') === 'zh';
             patch.subtitle = `${isZh ? '在线' : 'Online'} · ${String(patch.role).trim()}`;
-          }
-          if (existing.kind === 'group' && patch.members !== undefined && patch.role === undefined) {
-            patch.role = `${Array.isArray(patch.members) ? patch.members.length : 0} members`;
           }
 
           const shouldResetSession = Boolean(

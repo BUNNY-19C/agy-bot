@@ -101,8 +101,8 @@ function makeAbortError(message = 'ACP turn cancelled') {
   return err;
 }
 
-function makeTimeoutError(timeoutMs) {
-  const err = new Error(`ACP turn timed out after ${timeoutMs}ms`);
+function makeTimeoutError(timeoutMs, reason = '') {
+  const err = new Error(reason || `ACP turn timed out after ${timeoutMs}ms`);
   err.name = 'TimeoutError';
   return err;
 }
@@ -565,11 +565,24 @@ export function createAcpClient(clientOpts = {}) {
     onProgress,
     onPermissionRequest,
     signal,
-    timeoutMs = 300000,
+    timeoutMs,
+    idleTimeoutMs,
+    maxTurnMs,
   }) {
     if (signal?.aborted) {
       throw signal.reason || makeAbortError();
     }
+
+    const effectiveIdleTimeoutMs =
+      idleTimeoutMs !== undefined
+        ? Math.max(1, Number(idleTimeoutMs) || 300000)
+        : timeoutMs !== undefined
+          ? Math.max(1, Number(timeoutMs) || 300000)
+          : 300000;
+    const effectiveMaxTurnMs =
+      maxTurnMs !== undefined
+        ? Math.max(1, Number(maxTurnMs) || 1800000)
+        : Math.max(effectiveIdleTimeoutMs, 1800000);
 
     const queueKey = bot?.agyConversationId || bot?.id || 'default';
     return enqueueForSession(queueKey, async () => {
@@ -586,7 +599,8 @@ export function createAcpClient(clientOpts = {}) {
       let usedTokens = 0;
       const toolMap = new Map();
       const toolOrder = [];
-      let timedOut = false;
+      let settled = false;
+      let timeoutError = null;
 
       const buildProgressPayload = (status) => {
         const toolCalls = toolOrder.map((id) => toolMap.get(id)).filter(Boolean);
@@ -608,8 +622,9 @@ export function createAcpClient(clientOpts = {}) {
       let onAbort = null;
       const abortPromise = new Promise((_, reject) => {
         onAbort = () => {
+          settled = true;
           sendNotification('session/cancel', { sessionId });
-          reject(timedOut ? makeTimeoutError(timeoutMs) : (signal?.reason || makeAbortError()));
+          reject(timeoutError || signal?.reason || makeAbortError());
         };
         if (signal) {
           if (signal.aborted) {
@@ -620,20 +635,60 @@ export function createAcpClient(clientOpts = {}) {
         }
       });
 
-      let timeoutHandle = null;
+      let idleHandle = null;
+      let maxTurnHandle = null;
+      let waitingForPermission = false;
+
+      const pauseIdleWatchdog = () => {
+        if (idleHandle) {
+          clearTimeout(idleHandle);
+          idleHandle = null;
+        }
+      };
+
+      let rejectTimeout = null;
       const timeoutPromise = new Promise((_, reject) => {
-        timeoutHandle = setTimeout(() => {
-          timedOut = true;
-          sendNotification('session/cancel', { sessionId });
-          reject(makeTimeoutError(timeoutMs));
-        }, timeoutMs);
-        timeoutHandle.unref?.();
+        rejectTimeout = reject;
       });
+
+      const triggerTimeout = (err) => {
+        if (settled) return;
+        settled = true;
+        timeoutError = err;
+        pauseIdleWatchdog();
+        clearTimeout(maxTurnHandle);
+        sendNotification('session/cancel', { sessionId });
+        rejectTimeout(err);
+      };
+
+      const resetIdleWatchdog = () => {
+        pauseIdleWatchdog();
+        if (settled || waitingForPermission) return;
+        idleHandle = setTimeout(() => {
+          triggerTimeout(
+            makeTimeoutError(
+              effectiveIdleTimeoutMs,
+              `ACP turn stalled after ${effectiveIdleTimeoutMs}ms without activity`
+            )
+          );
+        }, effectiveIdleTimeoutMs);
+        idleHandle.unref?.();
+      };
+
+      maxTurnHandle = setTimeout(() => {
+        triggerTimeout(makeTimeoutError(effectiveMaxTurnMs));
+      }, effectiveMaxTurnMs);
+      maxTurnHandle.unref?.();
+
+      resetIdleWatchdog();
 
       sessionListeners.set(sessionId, {
         onUpdate(update) {
           if (!update || typeof update !== 'object') return;
           const kind = update.sessionUpdate;
+          if (kind) {
+            resetIdleWatchdog();
+          }
 
           if (kind === 'agent_thought_chunk') {
             const chunkText = String(update.content?.text || '');
@@ -670,19 +725,26 @@ export function createAcpClient(clientOpts = {}) {
           }
         },
         async onPermission(params) {
-          if (typeof onPermissionRequest === 'function') {
-            return onPermissionRequest({
-              sessionId,
-              toolCall: params?.toolCall || null,
-              options: Array.isArray(params?.options) ? params.options : [],
-              signal,
-            });
+          waitingForPermission = true;
+          pauseIdleWatchdog();
+          try {
+            if (typeof onPermissionRequest === 'function') {
+              return await onPermissionRequest({
+                sessionId,
+                toolCall: params?.toolCall || null,
+                options: Array.isArray(params?.options) ? params.options : [],
+                signal,
+              });
+            }
+            const options = Array.isArray(params?.options) ? params.options : [];
+            const allowOpt =
+              options.find((o) => /allow/i.test(String(o?.kind || o?.optionId || o?.name || ''))) ||
+              options[0];
+            return allowOpt?.optionId ? { optionId: allowOpt.optionId } : { cancelled: true };
+          } finally {
+            waitingForPermission = false;
+            resetIdleWatchdog();
           }
-          const options = Array.isArray(params?.options) ? params.options : [];
-          const allowOpt =
-            options.find((o) => /allow/i.test(String(o?.kind || o?.optionId || o?.name || ''))) ||
-            options[0];
-          return allowOpt?.optionId ? { optionId: allowOpt.optionId } : { cancelled: true };
         },
       });
 
@@ -693,10 +755,12 @@ export function createAcpClient(clientOpts = {}) {
             sessionId,
             prompt: [{ type: 'text', text: String(userPrompt || '') }],
           },
-          timeoutMs + 5000
+          effectiveMaxTurnMs + 5000
         );
+        promptRpcPromise.catch(() => {});
 
         const promptRes = await Promise.race([promptRpcPromise, abortPromise, timeoutPromise]);
+        settled = true;
         const toolCalls = toolOrder.map((id) => toolMap.get(id)).filter(Boolean);
         const completedToolCount = toolCalls.filter((t) => t.status === 'completed').length;
 
@@ -712,7 +776,9 @@ export function createAcpClient(clientOpts = {}) {
           stopReason: promptRes?.stopReason || 'end_turn',
         };
       } finally {
-        clearTimeout(timeoutHandle);
+        settled = true;
+        pauseIdleWatchdog();
+        clearTimeout(maxTurnHandle);
         if (signal && onAbort) {
           signal.removeEventListener('abort', onAbort);
         }

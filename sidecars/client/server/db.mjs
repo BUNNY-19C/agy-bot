@@ -59,6 +59,13 @@ function formatPreview(text, maxLen = 64) {
   return `${singleLine.slice(0, maxLen - 1)}…`;
 }
 
+const AUTO_GROUP_SUBTITLE_RE = /^\d+\s*(members?|位成员)$/i;
+
+function isAutoOrEmptyGroupSubtitle(subtitle) {
+  const clean = String(subtitle || '').trim();
+  return !clean || AUTO_GROUP_SUBTITLE_RE.test(clean);
+}
+
 function makeShortLabel(name, explicitShort = '') {
   const cleanShort = String(explicitShort || '').trim();
   if (cleanShort) return cleanShort.slice(0, 2);
@@ -213,6 +220,18 @@ export function createDatabase(dataDir = resolveDataDir()) {
   const botCols = db.prepare('PRAGMA table_info(bots)').all();
   if (!botCols.some((c) => c.name === 'avatar_url')) {
     db.exec("ALTER TABLE bots ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''");
+  }
+
+  // Heal stale auto-generated group role/subtitle counts on startup (preserving custom descriptions).
+  const existingGroups = db.prepare("SELECT id, role, subtitle, members_json FROM bots WHERE kind = 'group'").all();
+  for (const grpRow of existingGroups) {
+    const members = safeParseJson(grpRow.members_json, []);
+    const countLabel = `${Array.isArray(members) ? members.length : 0} members`;
+    const nextRole = isAutoOrEmptyGroupSubtitle(grpRow.role) ? countLabel : grpRow.role;
+    const nextSubtitle = isAutoOrEmptyGroupSubtitle(grpRow.subtitle) ? countLabel : grpRow.subtitle;
+    if (nextRole !== grpRow.role || nextSubtitle !== grpRow.subtitle) {
+      db.prepare('UPDATE bots SET role = ?, subtitle = ? WHERE id = ?').run(nextRole, nextSubtitle, grpRow.id);
+    }
   }
 
   const stmtCountBots = db.prepare('SELECT COUNT(*) AS cnt FROM bots');
@@ -410,11 +429,15 @@ export function createDatabase(dataDir = resolveDataDir()) {
     const members = kind === 'group' ? sanitizeGroupMembers(input.members) : [];
     const role =
       kind === 'group'
-        ? String(input.role || `${members.length} members`).trim()
+        ? isAutoOrEmptyGroupSubtitle(input.role)
+          ? `${members.length} members`
+          : String(input.role).trim()
         : String(input.role || 'Domain Specialist').trim();
     const subtitle =
       kind === 'group'
-        ? String(input.subtitle || `${members.length} members`).trim()
+        ? isAutoOrEmptyGroupSubtitle(input.subtitle)
+          ? `${members.length} members`
+          : String(input.subtitle).trim()
         : String(input.subtitle || `Online · ${role}`).trim();
     const createdAt = input.createdAt || new Date().toISOString();
     const time = input.lastTime || nowHHMM();
@@ -535,6 +558,20 @@ export function createDatabase(dataDir = resolveDataDir()) {
       const cleanMembers = existing.kind === 'group' ? sanitizeGroupMembers(patch.members) : [];
       sets.push('members_json = ?');
       values.push(JSON.stringify(cleanMembers));
+      if (existing.kind === 'group') {
+        const countLabel = `${cleanMembers.length} members`;
+        if (!Object.prototype.hasOwnProperty.call(patch, 'role') || patch.role === undefined) {
+          sets.push('role = ?');
+          values.push(countLabel);
+        }
+        if (
+          (!Object.prototype.hasOwnProperty.call(patch, 'subtitle') || patch.subtitle === undefined) &&
+          isAutoOrEmptyGroupSubtitle(existing.subtitle)
+        ) {
+          sets.push('subtitle = ?');
+          values.push(countLabel);
+        }
+      }
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'agyConversationId')) {
       sets.push('agy_conversation_id = ?');
@@ -563,9 +600,14 @@ export function createDatabase(dataDir = resolveDataDir()) {
           const members = safeParseJson(grpRow.members_json, []);
           if (members.includes(existing.id)) {
             const nextMembers = members.filter((m) => m !== existing.id);
-            db.prepare('UPDATE bots SET members_json = ?, role = ? WHERE id = ?').run(
+            const countLabel = `${nextMembers.length} members`;
+            const nextSubtitle = isAutoOrEmptyGroupSubtitle(grpRow.subtitle)
+              ? countLabel
+              : grpRow.subtitle;
+            db.prepare('UPDATE bots SET members_json = ?, role = ?, subtitle = ? WHERE id = ?').run(
               JSON.stringify(nextMembers),
-              `${nextMembers.length} members`,
+              countLabel,
+              nextSubtitle,
               grpRow.id
             );
           }
