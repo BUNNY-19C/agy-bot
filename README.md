@@ -6,7 +6,7 @@ A Telegram-style multi-agent IM workbench inside **Antigravity**, powered by **O
 
 Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL persistence) and native Antigravity Aux Pane Sidecar integration (`sidecars/client/sidecar.json`).
 
-![Agy Bot Light Mode Showcase — Multi-Agent Group Chat, Custom Avatars & Local Tool Workflow](./docs/images/ui-showcase-en.jpg)
+![Agy Bot Light Mode Showcase — Multi-Agent Group Chat, Custom Avatars & Local Tool Workflow](./docs/images/ui-showcase-en.png)
 
 > *Live Light Mode showcase: a 7-member team group with custom studio portraits generated via a local `gen-image` skill (85% ACP KV cache hit across 26 tool calls). Fresh installations start cleanly with only **Chief (CEO)** — specialists, avatars, and groups are created on demand.*
 
@@ -24,7 +24,7 @@ Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL p
 
 ### Official ACP Cloud Model & Session Binding
 
-![Bot Profile & Routing — Official Antigravity ACP (Gemini 4 Neon XHigh) & Persistent ACP Session ID](./docs/images/ui-acp-config.jpg)
+![Bot Profile & Routing — Official Antigravity ACP (Gemini 4 Neon XHigh) & Persistent ACP Session ID](./docs/images/ui-acp-config.png)
 
 > *Per-bot profile drawer showing Official Antigravity ACP (`Gemini 4 Neon (XHigh)`), custom avatar & persona controls, and persistent **ACP Session Binding** (warm resident context reuse with one-click session reset).*
 
@@ -71,7 +71,7 @@ agy plugin install ~/.gemini/config/plugins/agy-bot
 
 ## Local OpenAI-Compatible Models
 
-![Local oMLX Model Running Live in Specialist Chat](./docs/images/ui-local-omlx-en.jpg)
+![Local oMLX Model Running Live in Specialist Chat](./docs/images/ui-local-omlx-en.png)
 
 <details>
 <summary>Endpoint Settings Drawer</summary>

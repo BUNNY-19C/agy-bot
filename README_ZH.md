@@ -6,7 +6,7 @@
 
 纯原生 Node.js ESM（内置 `node:sqlite` WAL 持久化），**零第三方 npm 依赖**，通过 Antigravity 原生 Aux Pane Sidecar（`sidecars/client/sidecar.json`）挂载运行。
 
-![Agy Bot 浅色模式实拍：多 Bot 群聊、自定义头像与本地生图工作流](./docs/images/ui-showcase-zh.jpg)
+![Agy Bot 浅色模式实拍：多 Bot 群聊、自定义头像与本地生图工作流](./docs/images/ui-showcase-zh.png)
 
 > *实机浅色模式（Light Mode）效果图：7 人「团队群」调用本机 `gen-image` 技能连跑 26 次工具、ACP 缓存命中率 85%，并自动将新生成的头像写入侧边栏与群组拼贴头像。默认初次安装仅包含 **首席执行官（CEO）** 一个角色，专员、头像与群聊均按需创建。*
 
@@ -24,7 +24,7 @@
 
 ### 官方 ACP 云端模型与会话绑定
 
-![Bot 配置抽屉：官方 Antigravity ACP（Gemini 4 Neon XHigh）与常驻 ACP Session ID 绑定](./docs/images/ui-acp-config.jpg)
+![Bot 配置抽屉：官方 Antigravity ACP（Gemini 4 Neon XHigh）与常驻 ACP Session ID 绑定](./docs/images/ui-acp-config.png)
 
 > *右侧 Bot 档案与路由面板：可为专员配置官方 Antigravity ACP 模型（如 `Gemini 4 Neon (XHigh)`）、自定义头像与人设规则，并直观查看与一键重置常驻复用的 **ACP Session Binding** 会话 ID。*
 
@@ -69,7 +69,7 @@ agy plugin install ~/.gemini/config/plugins/agy-bot
 
 ## 本机 OpenAI 兼容模型配置
 
-![专员 Bot 实测接入本机 oMLX 模型](./docs/images/ui-local-omlx-zh.jpg)
+![专员 Bot 实测接入本机 oMLX 模型](./docs/images/ui-local-omlx-zh.png)
 
 <details>
 <summary>本机端点配置抽屉</summary>
