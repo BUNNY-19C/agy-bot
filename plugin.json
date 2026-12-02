@@ -1,0 +1,18 @@
+{
+  "name": "agy-bot",
+  "displayName": "Agy Bot",
+  "version": "0.2.0",
+  "description": "Multi-agent IM workbench inside Antigravity powered by Official ACP (agy acp --stdio) and local OpenAI-compatible LLMs (oMLX, LM Studio, Ollama), featuring a Chief orchestrator, dynamic specialist bots, manual group chats, and SQLite persistence.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Jerry Xiong (@Jerry_Galaxy)",
+    "url": "https://x.com/Jerry_Galaxy"
+  },
+  "homepage": "https://github.com/JerryXiong/agy-bot",
+  "repository": "https://github.com/JerryXiong/agy-bot",
+  "suggestedPrompts": [
+    "Open Agy Bot and ask Chief to create a Coding specialist bot",
+    "In Agy Bot, assign a multi-step research and review task to Chief",
+    "Configure a local OpenAI-compatible endpoint (oMLX, LM Studio, or Ollama) in Agy Bot"
+  ]
+}

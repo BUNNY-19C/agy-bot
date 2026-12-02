@@ -1,0 +1,97 @@
+# Agy Bot
+
+**English** | [简体中文](./README_ZH.md)
+
+A Telegram-style multi-agent IM workbench inside **Antigravity**, powered by **Official Antigravity ACP (`agy acp --stdio`)** and **local OpenAI-compatible LLMs** (`oMLX`, `LM Studio`, `Ollama`, or custom endpoints).
+
+Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL persistence) and native Antigravity Aux Pane Sidecar integration (`sidecars/client/sidecar.json`).
+
+![Agy Bot English UI](./docs/images/ui-en.png)
+
+> *Demo workspace shown above with custom specialists and group chats. Fresh installations start cleanly with only **Chief (CEO)** — you can create specialists and groups anytime via chat or `+`.*
+
+## Why Agy Bot
+
+- **Official Antigravity Models + Quota Freedom**: Reuse your existing Antigravity subscription models (`Gemini 4 Neon`, `Carbon`, `Hydrogen`, `Claude Opus / Sonnet`, etc.) directly inside your own multi-bot workspace.
+- **100% Antigravity ToS Compliant**: Runs strictly via unmodified official interfaces (`agy acp --stdio` + Antigravity Sidecar), binds strictly to `127.0.0.1`, performs zero OAuth token extraction, and never exposes an external model proxy.
+- **Privacy-First Local LLM Support**: Route specific bots (such as casual chat or sensitive local tasks) to your local OpenAI-compatible server (`oMLX`, `LM Studio`, `Ollama`) so private prompts never leave your machine.
+- **Clean CEO-First Onboarding**: Starts with a single **Chief (CEO)** orchestrator. Ask Chief directly in chat to spin up new specialists, create bots/groups via `+`, or configure parallel delegation across specialists.
+- **Manual Multi-Bot Group Chats**: Combine Chief and any created specialists into custom group channels with `@mention` routing.
+- **Interactive Tool Approval & Image Preview**: Approve or reject ACP tool calls inline in the chat pane, and preview generated local images full-screen via `/api/media` Lightbox.
+- **Bilingual UI (EN / 中文) & Extensible i18n**: Switch live between English and Chinese in the header (`EN / 中文`), with modular locale dictionaries in [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js).
+
+## Architecture
+
+![Agy Bot Architecture](./docs/images/architecture.png)
+
+## Requirements
+
+- **Antigravity Desktop** & **`agy` CLI** installed and signed in (`agy acp --stdio` available in `PATH` or `~/.local/bin/agy`)
+- **Node.js >= 22.13.0** (uses built-in `node:sqlite` with zero `npm install` needed)
+
+## Installation
+
+### Option 1: Install from GitHub Clone (Recommended)
+
+Clone directly into your Antigravity global plugins directory:
+
+```bash
+mkdir -p ~/.gemini/config/plugins
+git clone https://github.com/JerryXiong/agy-bot ~/.gemini/config/plugins/agy-bot
+```
+
+Validate the plugin manifest strictly:
+
+```bash
+agy plugin validate ~/.gemini/config/plugins/agy-bot --strict
+```
+
+Enable **Agy Bot** in Antigravity Customizations (or ask the Antigravity agent `"Open Agy Bot"`). The panel docks in the Aux Pane and also runs as a full standalone window at `http://127.0.0.1:8790`.
+
+### Option 2: Install via `agy plugin install`
+
+```bash
+agy plugin install ~/.gemini/config/plugins/agy-bot
+```
+
+## Local OpenAI-Compatible Models
+
+![Local OpenAI Endpoint Config](./docs/images/ui-local-llm.png)
+
+1. Create or select any specialist bot, then open **Settings / Routing** in the top-right header (Chief stays on Official ACP).
+2. Under **Local OpenAI Endpoint Config**, click a preset (**oMLX :8000**, **LM Studio :1234**, **Ollama :11434**, or **Custom OpenAI API**), adjust the port/URL if needed, and optionally enter an API key.
+3. Click **Save & Test Connection** to discover loaded chat models live.
+4. Switch any specialist bot's engine between **Official Antigravity ACP (Cloud)** and **Local OpenAI-Compatible API**.
+
+You can also override defaults via environment variables (`LOCAL_LLM_URL`, `LOCAL_LLM_API_KEY`, `AGY_BOT_ACP_BIN`, `AGY_BOT_STANDALONE_PORT`).
+
+## Optional: Accessing from iPhone via Tailscale
+
+Antigravity's built-in Remote Control does not load third-party Aux Pane plugins. To access the standalone workbench privately from your phone over your Tailnet without binding `0.0.0.0`:
+
+```bash
+tailscale serve --bg 8790
+```
+
+## Contributing Translations (`i18n.js`)
+
+We welcome PRs for additional UI languages (e.g., Japanese, Portuguese, Spanish). See [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js) — adding a new language requires only adding one locale object inside `LOCALES`.
+
+## Packaging a Release Zip
+
+Run tests and strict validation:
+
+```bash
+node --test sidecars/client/test/*.test.mjs
+agy plugin validate . --strict
+```
+
+Build a release archive and update `marketplace.json` SHA-256:
+
+```bash
+node scripts/package-release.mjs --repo JerryXiong/agy-bot
+```
+
+## License
+
+[MIT](./LICENSE) — Built by [Jerry Xiong (@Jerry_Galaxy)](https://x.com/Jerry_Galaxy).

@@ -1,0 +1,436 @@
+/**
+ * Fast Backend Unit Tests for Agy Bot Sidecar modules.
+ * Covers prompts.mjs, db.mjs, orchestrator.mjs parsers, engine-acp.mjs,
+ * engine-local.mjs (including streaming idle watchdog), and sse-hub.mjs.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  INITIAL_BOTS,
+  buildChiefSystemPrompt,
+  buildGroupSystemPrompt,
+  buildSpecialistSystemPrompt,
+  writeBotPromptFile,
+} from '../server/prompts.mjs';
+import { createDatabase, normalizeEngineKind } from '../server/db.mjs';
+import { parseActionBlocks, parseCreateBotIntent } from '../server/orchestrator.mjs';
+import { mapAcpModelId, resolveAcpBinary } from '../server/engine-acp.mjs';
+import {
+  isLocalWebSearchAvailable,
+  normalizeLocalBaseUrl,
+  resolveLocalConfig,
+  runLocalTurn,
+} from '../server/engine-local.mjs';
+import { createSseHub } from '../server/sse-hub.mjs';
+
+async function createTempDir(prefix = 'agy-bot-unit-') {
+  return fs.mkdtemp(path.join(os.tmpdir(), prefix));
+}
+
+test('prompts.mjs seeds only Chief and renders bilingual prompts cleanly', async () => {
+  assert.equal(INITIAL_BOTS.length, 1);
+  assert.equal(INITIAL_BOTS[0].id, 'chief');
+  assert.equal(INITIAL_BOTS[0].kind, 'chief');
+  assert.equal(INITIAL_BOTS[0].engine, 'acp');
+
+  const chiefEmptyEn = buildChiefSystemPrompt([], 'en');
+  assert.match(chiefEmptyEn, /No specialist bots created yet/);
+  assert.match(chiefEmptyEn, /CREATE_BOT/);
+  assert.match(chiefEmptyEn, /DELEGATE/);
+
+  const chiefWithBotsZh = buildChiefSystemPrompt(
+    [
+      {
+        id: 'coder',
+        kind: 'bot',
+        name: '技术官',
+        role: 'Architecture',
+        keywords: 'ts, node',
+        model: 'claude-opus-5-5-high',
+        sandbox: 0,
+      },
+    ],
+    'zh'
+  );
+  assert.match(chiefWithBotsZh, /botId="coder"/);
+  assert.match(chiefWithBotsZh, /可执行工程任务/);
+
+  const sandboxedSpec = buildSpecialistSystemPrompt(
+    { name: 'Auditor', role: 'Security', sandbox: true, skills: ['search'] },
+    'en'
+  );
+  assert.match(sandboxedSpec, /Sandbox enabled/);
+
+  const workspaceSpecZh = buildSpecialistSystemPrompt(
+    { name: '技术官', role: '工程', sandbox: false },
+    'zh'
+  );
+  assert.match(workspaceSpecZh, /工程执行权限/);
+
+  const groupPrompt = buildGroupSystemPrompt(
+    { name: 'Core', role: 'Review', subtitle: '3 members' },
+    { name: 'Coder', role: 'Code' },
+    [{ role: 'user', text: 'Check PR', time: '10:00' }],
+    'en'
+  );
+  assert.match(groupPrompt, /Core/);
+  assert.match(groupPrompt, /\[10:00\] User: Check PR/);
+
+  const tmpDir = await createTempDir();
+  try {
+    const promptPath = writeBotPromptFile(tmpDir, {
+      id: 'custom/bot:1',
+      name: 'Coder',
+      role: 'Code',
+      engine: 'acp',
+      model: 'gemini-4-neon-high',
+      sandbox: true,
+    });
+    const content = await fs.readFile(promptPath, 'utf8');
+    assert.ok(promptPath.endsWith('custom_bot_1.md'));
+    assert.match(content, /^# Coder/m);
+    assert.match(content, /## System Prompt/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('db.mjs normalizes engines, persists settings, manages group members, and clears threads cleanly', async () => {
+  assert.equal(normalizeEngineKind('resident'), 'acp');
+  assert.equal(normalizeEngineKind('acp'), 'acp');
+  assert.equal(normalizeEngineKind('unknown'), 'acp');
+  assert.equal(normalizeEngineKind(''), 'acp');
+  assert.equal(normalizeEngineKind('omlx'), 'local');
+  assert.equal(normalizeEngineKind('lmstudio'), 'local');
+  assert.equal(normalizeEngineKind('ollama'), 'local');
+  assert.equal(normalizeEngineKind('local'), 'local');
+
+  const tmpDir = await createTempDir();
+  let db = createDatabase(tmpDir);
+  try {
+    assert.equal(db.getSetting('missing_key', 'fallback'), 'fallback');
+    db.setSetting('local_llm', { preset: 'ollama', baseUrl: 'http://127.0.0.1:11434', apiKey: '' });
+    assert.deepEqual(db.getSetting('local_llm'), {
+      preset: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434',
+      apiKey: '',
+    });
+
+    const coder = db.createBot({ id: 'coder', name: 'Coder', role: 'Code', engine: 'resident' });
+    assert.equal(coder.engine, 'acp');
+
+    db.updateBot(coder.id, { unreadDelta: 3, agyConversationId: 'conv-123' });
+    assert.equal(db.getEntity(coder.id).unread, 3);
+    db.updateBot(coder.id, { unreadDelta: -99 });
+    assert.equal(db.getEntity(coder.id).unread, 0);
+
+    // Group creation deduplicates and drops invalid/group member IDs
+    const grp = db.createGroup({
+      id: 'grp_1',
+      name: 'Eng',
+      members: ['chief', 'coder', 'coder', 'nonexistent'],
+    });
+    assert.deepEqual(grp.members, ['chief', 'coder']);
+
+    // Trying to inject a group ID into members is stripped
+    const updatedGrp = db.updateBot('grp_1', { members: ['chief', 'coder', 'grp_1'] });
+    assert.deepEqual(updatedGrp.members, ['chief', 'coder']);
+
+    // Chief cannot be deleted; deleting specialist removes it from groups cleanly
+    assert.equal(db.deleteBot('chief'), false);
+    db.addMessage({ threadId: coder.id, role: 'user', text: 'Ping' });
+    assert.equal(db.getMessages(coder.id).length, 1);
+
+    db.clearThreadMessages(coder.id);
+    assert.equal(db.getMessages(coder.id).length, 0);
+    assert.equal(db.getEntity(coder.id).agyConversationId, null);
+
+    assert.equal(db.deleteBot(coder.id), true);
+    assert.deepEqual(db.getEntity('grp_1').members, ['chief']);
+
+    assert.equal(db.deleteBot('grp_1'), true);
+    assert.equal(db.getEntity('grp_1'), null);
+
+    // Reopen DB to verify persistence
+    db.close();
+    db = createDatabase(tmpDir);
+    assert.equal(db.getSetting('local_llm')?.preset, 'ollama');
+  } finally {
+    db.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('db.mjs migrates legacy bots table lacking avatar_url and persists avatarUrl + colors', async () => {
+  const legacyDir = await createTempDir('agy-bot-migrate-');
+  const dbPath = path.join(legacyDir, 'agy-bot.db');
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb.exec(`
+    CREATE TABLE bots (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL DEFAULT 'bot',
+      name TEXT NOT NULL,
+      short TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT '',
+      subtitle TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '#5EB5F7',
+      bg1 TEXT NOT NULL DEFAULT '#1E3A5F',
+      bg2 TEXT NOT NULL DEFAULT '#0F223A',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      unread INTEGER NOT NULL DEFAULT 0,
+      last_time TEXT NOT NULL DEFAULT '',
+      last_preview TEXT NOT NULL DEFAULT '',
+      engine TEXT NOT NULL DEFAULT 'acp',
+      model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen-high',
+      tone TEXT NOT NULL DEFAULT '',
+      sandbox INTEGER NOT NULL DEFAULT 1,
+      skills_json TEXT NOT NULL DEFAULT '[]',
+      keywords TEXT NOT NULL DEFAULT '',
+      members_json TEXT NOT NULL DEFAULT '[]',
+      agy_conversation_id TEXT,
+      custom INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 100,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO bots (id, kind, name, short, created_at) VALUES ('chief', 'chief', 'Chief', 'CH', '2026-01-01T00:00:00.000Z');
+  `);
+  rawDb.close();
+
+  const db = createDatabase(legacyDir);
+  try {
+    const chief = db.getEntity('chief');
+    assert.equal(chief.avatarUrl, '');
+    const updated = db.updateBot('chief', {
+      avatarUrl: '/api/avatars/chief-1.png',
+      color: '#10B981',
+      bg1: '#133A2E',
+      bg2: '#0A211A',
+    });
+    assert.equal(updated.avatarUrl, '/api/avatars/chief-1.png');
+    assert.equal(updated.color, '#10B981');
+    assert.equal(updated.bg1, '#133A2E');
+    assert.equal(updated.bg2, '#0A211A');
+  } finally {
+    db.close();
+    await fs.rm(legacyDir, { recursive: true, force: true });
+  }
+});
+
+test('orchestrator.mjs parseActionBlocks & parseCreateBotIntent handle valid and malformed inputs', () => {
+  const valid = parseActionBlocks(
+    'Dispatching now.\n<<<ACTION:DELEGATE {"tasks":[{"botId":"coder","brief":"Check SSE"}]}>>>'
+  );
+  assert.equal(valid.visibleText, 'Dispatching now.');
+  assert.equal(valid.actions.length, 1);
+  assert.equal(valid.actions[0].type, 'DELEGATE');
+
+  const malformed = parseActionBlocks(
+    'Hello world\n<<<ACTION:CREATE_BOT {broken json>>>\nTrailing line'
+  );
+  assert.equal(malformed.visibleText, 'Hello world\n\nTrailing line');
+  assert.equal(malformed.actions.length, 0);
+
+  const enIntent1 = parseCreateBotIntent('Create a Security Auditor bot focused on OAuth and TLS');
+  assert.equal(enIntent1?.name, 'Security Auditor');
+  assert.match(enIntent1?.role || '', /OAuth and TLS/);
+
+  const enIntent2 = parseCreateBotIntent('Add an SQL Analyst specialist for query optimization');
+  assert.equal(enIntent2?.name, 'SQL Analyst');
+
+  const zhIntent = parseCreateBotIntent('帮我新建一个测试官，负责端到端回归测试');
+  assert.equal(zhIntent?.name, '测试官');
+  assert.match(zhIntent?.role || '', /端到端回归测试/);
+
+  assert.equal(parseCreateBotIntent('What is the weather today?'), null);
+});
+
+test('engine-acp.mjs resolves binary across platforms and maps model aliases', async () => {
+  assert.equal(mapAcpModelId(''), 'gemini-4-hydrogen-high');
+  assert.equal(mapAcpModelId('pro'), 'gemini-4-neon-high');
+  assert.equal(mapAcpModelId('flash'), 'gemini-4-hydrogen-high');
+  assert.equal(mapAcpModelId('flash_lite'), 'gemini-4-hydrogen-low');
+  assert.equal(mapAcpModelId('claude-sonnet-5-5-high'), 'claude-sonnet-5-5-high');
+
+  const tmpDir = await createTempDir();
+  const winDir = path.join(tmpDir, 'winbin');
+  const posixDir = path.join(tmpDir, 'posixbin');
+  await fs.mkdir(winDir, { recursive: true });
+  await fs.mkdir(posixDir, { recursive: true });
+
+  const winExe = path.join(winDir, 'agy.cmd');
+  const posixBin = path.join(posixDir, 'agy');
+  await fs.writeFile(winExe, '@echo off\r\n', 'utf8');
+  await fs.writeFile(posixBin, '#!/bin/sh\n', { mode: 0o755 });
+
+  try {
+    assert.equal(resolveAcpBinary({ AGY_BOT_ACP_BIN: '/custom/agy', PATH: '' }, 'linux'), '/custom/agy');
+    assert.equal(resolveAcpBinary({ PATH: posixDir }, 'linux'), posixBin);
+    assert.equal(resolveAcpBinary({ PATH: winDir }, 'win32'), winExe);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('engine-local.mjs normalizes URLs, ignores legacy OMLX_* env vars, checks optional AGY_BOT_WEB_SEARCH_SCRIPT, and enforces streaming idle watchdog', async () => {
+  assert.equal(normalizeLocalBaseUrl('http://127.0.0.1:1234/v1/'), 'http://127.0.0.1:1234');
+  assert.equal(normalizeLocalBaseUrl('http://localhost:11434///'), 'http://localhost:11434');
+  assert.equal(normalizeLocalBaseUrl(''), 'http://127.0.0.1:8000');
+
+  const prevEnv = {
+    LOCAL_LLM_URL: process.env.LOCAL_LLM_URL,
+    LOCAL_LLM_API_KEY: process.env.LOCAL_LLM_API_KEY,
+    OMLX_URL: process.env.OMLX_URL,
+    OMLX_API_KEY: process.env.OMLX_API_KEY,
+  };
+  try {
+    delete process.env.LOCAL_LLM_URL;
+    delete process.env.LOCAL_LLM_API_KEY;
+    process.env.OMLX_URL = 'http://127.0.0.1:8012';
+    process.env.OMLX_API_KEY = 'legacy-key';
+
+    const cleanCfg = resolveLocalConfig();
+    assert.equal(cleanCfg.baseUrl, 'http://127.0.0.1:8000');
+    assert.equal(cleanCfg.apiKey, '');
+
+    process.env.LOCAL_LLM_URL = 'http://127.0.0.1:1234/v1';
+    process.env.LOCAL_LLM_API_KEY = 'explicit-local-key';
+    const explicitCfg = resolveLocalConfig();
+    assert.equal(explicitCfg.baseUrl, 'http://127.0.0.1:1234');
+    assert.equal(explicitCfg.apiKey, 'explicit-local-key');
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  const cfg = resolveLocalConfig({ preset: 'lmstudio', baseUrl: 'http://127.0.0.1:1234/v1', apiKey: ' k1 ' });
+  assert.equal(cfg.preset, 'lmstudio');
+  assert.equal(cfg.baseUrl, 'http://127.0.0.1:1234');
+  assert.equal(cfg.apiKey, 'k1');
+
+  const prevScript = process.env.AGY_BOT_WEB_SEARCH_SCRIPT;
+  const scriptTmpDir = await createTempDir('agy-bot-web-hook-');
+  const tempScriptPath = path.join(scriptTmpDir, 'custom_search.py');
+  try {
+    delete process.env.AGY_BOT_WEB_SEARCH_SCRIPT;
+    assert.equal(isLocalWebSearchAvailable(), false);
+
+    await fs.writeFile(tempScriptPath, '#!/usr/bin/env python3\n', 'utf8');
+    process.env.AGY_BOT_WEB_SEARCH_SCRIPT = tempScriptPath;
+    assert.equal(isLocalWebSearchAvailable(), true);
+  } finally {
+    if (prevScript === undefined) delete process.env.AGY_BOT_WEB_SEARCH_SCRIPT;
+    else process.env.AGY_BOT_WEB_SEARCH_SCRIPT = prevScript;
+    await fs.rm(scriptTmpDir, { recursive: true, force: true });
+  }
+
+  // Inline <think> extraction + periodic streaming chunk resets idle watchdog
+  let mode = 'periodic';
+  const mockServer = http.createServer(async (req, res) => {
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (mode === 'periodic') {
+        // Send 3 chunks spaced 90ms apart (total 270ms > idleTimeoutMs=160ms) -> must succeed!
+        res.write(`data: ${JSON.stringify({ model: 'm1', choices: [{ delta: { content: '<think>plan' } }] })}\n\n`);
+        await new Promise((r) => setTimeout(r, 90));
+        res.write(`data: ${JSON.stringify({ model: 'm1', choices: [{ delta: { content: ' done</think>Final ' } }] })}\n\n`);
+        await new Promise((r) => setTimeout(r, 90));
+        res.write(`data: ${JSON.stringify({ model: 'm1', choices: [{ delta: { content: 'Answer' } }] })}\n\n`);
+        res.end('data: [DONE]\n\n');
+        return;
+      }
+      // Stalled mode: emit nothing and hang so idleTimeoutMs triggers
+      res.write(': keep-open\n\n');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const port = mockServer.address().port;
+
+  try {
+    const okRes = await runLocalTurn({
+      bot: { id: 'b1', name: 'B1', model: 'm1', skills: [] },
+      config: { baseUrl: `http://127.0.0.1:${port}`, apiKey: '' },
+      userPrompt: 'hello',
+      timeoutMs: 2000,
+      idleTimeoutMs: 160,
+    });
+    assert.equal(okRes.thinking, 'plan done');
+    assert.equal(okRes.text, 'Final Answer');
+
+    mode = 'stalled';
+    await assert.rejects(
+      () =>
+        runLocalTurn({
+          bot: { id: 'b1', name: 'B1', model: 'm1', skills: [] },
+          config: { baseUrl: `http://127.0.0.1:${port}`, apiKey: '' },
+          userPrompt: 'hello',
+          timeoutMs: 2000,
+          idleTimeoutMs: 150,
+        }),
+      (err) => err?.name === 'TimeoutError' && /stalled/i.test(err.message)
+    );
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+test('sse-hub.mjs enforces per-port client cap, evicts oldest, and broadcasts events', () => {
+  const hub = createSseHub({ maxClientsPerPort: 2, keepaliveMs: 60000 });
+
+  function makeMockClient(localPort = 8790) {
+    const req = new EventEmitter();
+    req.socket = new EventEmitter();
+    req.socket.localPort = localPort;
+
+    const res = new EventEmitter();
+    res.chunks = [];
+    res.writableEnded = false;
+    res.destroyed = false;
+    res.writeHead = () => {};
+    res.flushHeaders = () => {};
+    res.write = (chunk) => {
+      res.chunks.push(String(chunk));
+      return true;
+    };
+    res.end = () => {
+      res.writableEnded = true;
+    };
+    return { req, res };
+  }
+
+  try {
+    const c1 = makeMockClient(8790);
+    const c2 = makeMockClient(8790);
+    const c3 = makeMockClient(8790);
+
+    hub.addClient(c1.req, c1.res);
+    hub.addClient(c2.req, c2.res);
+    assert.equal(hub.clientCount(), 2);
+
+    // Adding c3 on the same port must evict c1 with event: superseded
+    hub.addClient(c3.req, c3.res);
+    assert.equal(hub.clientCount(), 2);
+    assert.ok(c1.res.writableEnded);
+    assert.ok(c1.res.chunks.some((ch) => ch.includes('event: superseded')));
+
+    hub.broadcast('bot_created', { id: 'coder' });
+    assert.ok(c2.res.chunks.some((ch) => ch.includes('event: bot_created') && ch.includes('"coder"')));
+    assert.ok(c3.res.chunks.some((ch) => ch.includes('event: bot_created') && ch.includes('"coder"')));
+  } finally {
+    hub.closeAll();
+    assert.equal(hub.clientCount(), 0);
+  }
+});

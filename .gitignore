@@ -1,0 +1,10 @@
+.DS_Store
+node_modules/
+outputs/
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.log
+scratch/
+sidecars/client/data/

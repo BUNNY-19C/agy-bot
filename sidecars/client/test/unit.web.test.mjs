@@ -1,0 +1,160 @@
+/**
+ * Fast Frontend Contract & Plugin Hygiene Unit Tests.
+ * Runs in <100ms with zero browser overhead to catch:
+ *  - Missing or mismatched EN/ZH i18n keys or {var} placeholders
+ *  - DOM ID drift between web/index.html and web/app.js
+ *  - Missing CSS classes (e.g. avatar-circle / avatar-collage regressions)
+ *  - Manifest / privacy leaks
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLIENT_DIR = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(CLIENT_DIR, '..', '..');
+const WEB_DIR = path.join(CLIENT_DIR, 'web');
+
+function extractPlaceholders(str) {
+  return [...String(str || '').matchAll(/\{([a-zA-Z0-9_]+)\}/g)]
+    .map((m) => m[1])
+    .sort();
+}
+
+test('i18n.js LOCALES.en and LOCALES.zh have 100% key and placeholder parity', async () => {
+  const code = await fs.readFile(path.join(WEB_DIR, 'i18n.js'), 'utf8');
+  const sandbox = {
+    window: { localStorage: { getItem: () => null, setItem: () => {} } },
+    navigator: { language: 'en-US' },
+    document: { documentElement: { lang: 'en' } },
+  };
+  vm.runInNewContext(code, sandbox);
+
+  const i18n = sandbox.window.AgyBotI18n;
+  assert.ok(i18n && i18n.LOCALES);
+
+  const enKeys = Object.keys(i18n.LOCALES.en);
+  const zhKeys = Object.keys(i18n.LOCALES.zh);
+
+  const missingInZh = enKeys.filter((k) => !(k in i18n.LOCALES.zh));
+  const missingInEn = zhKeys.filter((k) => !(k in i18n.LOCALES.en));
+  assert.deepEqual(missingInZh, [], `Missing keys in zh: ${missingInZh.join(', ')}`);
+  assert.deepEqual(missingInEn, [], `Missing keys in en: ${missingInEn.join(', ')}`);
+
+  for (const key of enKeys) {
+    const enVal = i18n.LOCALES.en[key];
+    const zhVal = i18n.LOCALES.zh[key];
+    assert.ok(typeof enVal === 'string' && enVal.length > 0, `Empty en value for ${key}`);
+    assert.ok(typeof zhVal === 'string' && zhVal.length > 0, `Empty zh value for ${key}`);
+    assert.deepEqual(
+      extractPlaceholders(enVal),
+      extractPlaceholders(zhVal),
+      `Placeholder mismatch for i18n key "${key}"`
+    );
+  }
+
+  i18n.setLocale('zh');
+  assert.equal(i18n.getLocale(), 'zh');
+  assert.match(i18n.t('removedToast', { name: '技术官' }), /技术官/);
+  i18n.setLocale('en');
+  assert.match(i18n.t('removedToast', { name: 'Coder' }), /Coder/);
+});
+
+test('web/index.html, web/app.js, and web/styles.css share consistent IDs and CSS classes', async () => {
+  const [html, appJs, stylesCss] = await Promise.all([
+    fs.readFile(path.join(WEB_DIR, 'index.html'), 'utf8'),
+    fs.readFile(path.join(WEB_DIR, 'app.js'), 'utf8'),
+    fs.readFile(path.join(WEB_DIR, 'styles.css'), 'utf8'),
+  ]);
+
+  // Collect every id="..." in index.html AND dynamic id="..." templates in app.js
+  const definedIds = new Set();
+  for (const src of [html, appJs]) {
+    for (const m of src.matchAll(/\bid\s*=\s*["']([^"']+)["']/g)) {
+      definedIds.add(m[1]);
+    }
+    for (const m of src.matchAll(/\.id\s*=\s*["']([^"']+)["']/g)) {
+      definedIds.add(m[1]);
+    }
+  }
+
+  const missingIds = [];
+  for (const m of appJs.matchAll(/document\.getElementById\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    if (!definedIds.has(m[1])) {
+      missingIds.push(m[1]);
+    }
+  }
+  assert.deepEqual(missingIds, [], `getElementById targets missing from HTML/JS templates: ${missingIds.join(', ')}`);
+
+  // Critical CSS classes must exist in styles.css
+  const cssClasses = new Set([...stylesCss.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)].map((m) => m[1]));
+  const requiredClasses = [
+    'avatar-circle',
+    'avatar-img',
+    'avatar-collage',
+    'collage-cell',
+    'drawer-avatar-actions',
+    'avatar-color-swatches',
+    'composer-attachments',
+    'composer-att-chip',
+    'msg-file-chip',
+    'lang-toggle-btn',
+    'modal-tabs',
+    'modal-tab-btn',
+    'member-check-list',
+    'member-check-item',
+    'preset-pill',
+    'local-endpoint-status',
+    'permission-card',
+    'media-lightbox',
+    'msg-image-card',
+    'routing-trace-box',
+    'creation-card',
+  ];
+  for (const cls of requiredClasses) {
+    assert.ok(cssClasses.has(cls), `Required CSS class .${cls} missing from styles.css`);
+  }
+
+  // Ensure stale broken class names are never reintroduced
+  assert.ok(!appJs.includes('group-mini-tile'));
+  assert.ok(!appJs.includes('group-grid-avatar'));
+});
+
+test('plugin manifests and codebase contain zero hardcoded secrets or personal traces', async () => {
+  const [pluginRaw, sidecarRaw, mpRaw, engineLocalRaw, appJsRaw, indexHtmlRaw, i18nJsRaw, readmeRaw, readmeZhRaw] =
+    await Promise.all([
+      fs.readFile(path.join(REPO_ROOT, 'plugin.json'), 'utf8'),
+      fs.readFile(path.join(CLIENT_DIR, 'sidecar.json'), 'utf8'),
+      fs.readFile(path.join(REPO_ROOT, 'marketplace.json'), 'utf8'),
+      fs.readFile(path.join(CLIENT_DIR, 'server', 'engine-local.mjs'), 'utf8'),
+      fs.readFile(path.join(WEB_DIR, 'app.js'), 'utf8'),
+      fs.readFile(path.join(WEB_DIR, 'index.html'), 'utf8'),
+      fs.readFile(path.join(WEB_DIR, 'i18n.js'), 'utf8'),
+      fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf8'),
+      fs.readFile(path.join(REPO_ROOT, 'README_ZH.md'), 'utf8'),
+    ]);
+
+  const plugin = JSON.parse(pluginRaw);
+  const sidecar = JSON.parse(sidecarRaw);
+  const mp = JSON.parse(mpRaw);
+
+  assert.equal(plugin.name, 'agy-bot');
+  assert.equal(sidecar.has_web_ui, true);
+  assert.equal(sidecar.env?.OMLX_API_KEY, undefined);
+  assert.equal(mp.plugins[0].name, 'agy-bot');
+  assert.equal(mp.plugins[0].source.type, 'archive');
+
+  const combined = `${pluginRaw}\n${sidecarRaw}\n${mpRaw}`;
+  assert.doesNotMatch(combined, /omlx123|500K|engine-resident|ConversationService/);
+
+  const codeCombined = `${engineLocalRaw}\n${appJsRaw}\n${indexHtmlRaw}\n${i18nJsRaw}`;
+  assert.doesNotMatch(codeCombined, /web-search-brave/i);
+
+  const personalPortAndEnv = `${engineLocalRaw}\n${appJsRaw}\n${readmeRaw}\n${readmeZhRaw}`;
+  assert.doesNotMatch(personalPortAndEnv, /8012|OMLX_API_KEY|OMLX_URL/);
+});

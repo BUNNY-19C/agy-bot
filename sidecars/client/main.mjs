@@ -1,0 +1,1271 @@
+/**
+ * Agy Bot Sidecar HTTP & SSE Server.
+ * Pure Node ESM (>=22.13 for node:sqlite), zero external dependencies.
+ */
+
+const [nodeMaj, nodeMin] = process.versions.node.split('.').map(Number);
+if (nodeMaj < 22 || (nodeMaj === 22 && nodeMin < 13)) {
+  console.error(
+    `[agy-bot] Node.js >= 22.13.0 is required (for built-in node:sqlite). Current version: v${process.versions.node}`
+  );
+  process.exit(1);
+}
+
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { createDatabase, normalizeEngineKind, resolveDataDir } from './server/db.mjs';
+import { writeBotPromptFile } from './server/prompts.mjs';
+import { isAcpAvailable, resolveAcpBinary, getAcpAvailableModels } from './server/engine-acp.mjs';
+import {
+  LOCAL_LLM_PRESETS,
+  resolveLocalConfig,
+  normalizeLocalBaseUrl,
+  listLocalModels,
+  isLocalWebSearchAvailable,
+} from './server/engine-local.mjs';
+import { createSseHub } from './server/sse-hub.mjs';
+import { createOrchestrator, nowHHMM } from './server/orchestrator.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const WEB_DIR = path.join(__dirname, 'web');
+const ASSETS_DIR = path.resolve(__dirname, '..', '..', 'assets');
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+
+const ALLOWED_IMAGE_MIME = new Map([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.webp', 'image/webp'],
+  ['.gif', 'image/gif'],
+  ['.svg', 'image/svg+xml'],
+  ['.avif', 'image/avif'],
+]);
+
+const ALLOWED_AVATAR_TYPES = {
+  'image/png': {
+    ext: 'png',
+    mime: 'image/png',
+    check: (buf) =>
+      buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47,
+  },
+  'image/jpeg': {
+    ext: 'jpg',
+    mime: 'image/jpeg',
+    check: (buf) => buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff,
+  },
+  'image/webp': {
+    ext: 'webp',
+    mime: 'image/webp',
+    check: (buf) =>
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP',
+  },
+  'image/gif': {
+    ext: 'gif',
+    mime: 'image/gif',
+    check: (buf) =>
+      buf.length >= 6 &&
+      (buf.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+        buf.subarray(0, 6).toString('ascii') === 'GIF89a'),
+  },
+};
+
+const AVATAR_EXT_MIME = new Map([
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.webp', 'image/webp'],
+  ['.gif', 'image/gif'],
+]);
+
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_TEXT_INLINE_BYTES = 256 * 1024;
+const TEXT_FILE_EXTS = new Set([
+  '.txt', '.md', '.json', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
+  '.py', '.go', '.rs', '.java', '.kt', '.swift', '.c', '.cpp', '.h',
+  '.css', '.html', '.xml', '.yaml', '.yml', '.toml', '.sh', '.zsh',
+  '.sql', '.csv', '.log', '.ini', '.conf',
+]);
+
+function isTextAttachment(buf, ext, mimeType) {
+  if (!buf || !buf.length || buf.length > MAX_TEXT_INLINE_BYTES) return false;
+  if (buf.includes(0)) return false;
+  const cleanMime = String(mimeType || '').toLowerCase().split(';')[0].trim();
+  if (
+    cleanMime.startsWith('text/') ||
+    cleanMime === 'application/json' ||
+    cleanMime === 'application/javascript' ||
+    cleanMime === 'application/xml'
+  ) {
+    return true;
+  }
+  return TEXT_FILE_EXTS.has(String(ext || '').toLowerCase());
+}
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function isPathWithinRoot(targetPath, rootPath) {
+  if (!targetPath || !rootPath) return false;
+  const rel = path.relative(rootPath, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function resolveSafeRoots() {
+  const candidates = [os.homedir(), os.tmpdir(), '/tmp'];
+  const out = [];
+  for (const c of candidates) {
+    if (!c) continue;
+    try {
+      out.push(await fs.realpath(c));
+    } catch {
+      out.push(path.resolve(c));
+    }
+  }
+  return out;
+}
+
+const STATIC_ROUTES = new Map([
+  ['/', { file: path.join(WEB_DIR, 'index.html'), type: 'text/html; charset=utf-8' }],
+  ['/index.html', { file: path.join(WEB_DIR, 'index.html'), type: 'text/html; charset=utf-8' }],
+  ['/styles.css', { file: path.join(WEB_DIR, 'styles.css'), type: 'text/css; charset=utf-8' }],
+  ['/i18n.js', { file: path.join(WEB_DIR, 'i18n.js'), type: 'application/javascript; charset=utf-8' }],
+  ['/app.js', { file: path.join(WEB_DIR, 'app.js'), type: 'application/javascript; charset=utf-8' }],
+  ['/logo.svg', { file: path.join(ASSETS_DIR, 'logo.svg'), type: 'image/svg+xml' }],
+  ['/favicon.svg', { file: path.join(ASSETS_DIR, 'logo.svg'), type: 'image/svg+xml' }],
+  ['/favicon.ico', { file: path.join(ASSETS_DIR, 'logo.svg'), type: 'image/svg+xml' }],
+]);
+
+const BOT_PALETTES = [
+  { color: '#10B981', bg1: '#133A2E', bg2: '#0A211A' },
+  { color: '#F472B6', bg1: '#461C36', bg2: '#291020' },
+  { color: '#60A5FA', bg1: '#1B365D', bg2: '#0E1E36' },
+  { color: '#F59E0B', bg1: '#422C10', bg2: '#271908' },
+  { color: '#A78BFA', bg1: '#2E1F4F', bg2: '#1A112C' },
+  { color: '#2DD4BF', bg1: '#123A36', bg2: '#09201E' },
+];
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        const err = new Error('Request payload too large');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        const err = new Error('Invalid JSON payload');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function listenOn(server, port, host = '127.0.0.1') {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      const addr = server.address();
+      resolve(typeof addr === 'object' && addr ? addr.port : port);
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+}
+
+function closeHttpServer(server) {
+  return new Promise((resolve) => {
+    if (!server) {
+      resolve();
+      return;
+    }
+    try {
+      server.close(() => resolve());
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function decodeParam(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function maskApiKey(key) {
+  const clean = String(key || '').trim();
+  if (!clean) return '';
+  if (clean.length <= 6) return '••••••';
+  return `${clean.slice(0, 3)}••••${clean.slice(-2)}`;
+}
+
+export async function startServer(opts = {}) {
+  const host = opts.host || '127.0.0.1';
+  const startedAt = new Date().toISOString();
+  const onRestart = typeof opts.onRestart === 'function' ? opts.onRestart : null;
+  const dataDir = opts.dataDir || resolveDataDir();
+  const AVATARS_DIR = path.join(dataDir, 'avatars');
+  const UPLOADS_DIR = path.join(dataDir, 'uploads');
+
+  async function deleteAvatarFileIfManaged(avatarUrl) {
+    const raw = String(avatarUrl || '').trim();
+    if (!raw.startsWith('/api/avatars/')) return;
+    const filename = raw.slice('/api/avatars/'.length);
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename) || filename.includes('..')) return;
+    await fs.unlink(path.join(AVATARS_DIR, filename)).catch(() => {});
+  }
+  const mockEngine =
+    opts.mockEngine !== undefined
+      ? Boolean(opts.mockEngine)
+      : process.env.AGY_BOT_MOCK_ENGINE === '1';
+
+  const envSidecarPort =
+    process.env.ANTIGRAVITY_SIDECAR_WEB_PORT !== undefined &&
+    process.env.ANTIGRAVITY_SIDECAR_WEB_PORT !== ''
+      ? Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT)
+      : null;
+
+  const envStandalonePort =
+    process.env.AGY_BOT_STANDALONE_PORT !== undefined &&
+    process.env.AGY_BOT_STANDALONE_PORT !== ''
+      ? Number(process.env.AGY_BOT_STANDALONE_PORT)
+      : 8790;
+
+  let primaryRequestedPort;
+  let secondaryRequestedPort = 0;
+
+  if (opts.port !== undefined) {
+    primaryRequestedPort = Number(opts.port);
+    if (opts.standalonePort !== undefined) {
+      secondaryRequestedPort = Number(opts.standalonePort) || 0;
+    }
+  } else if (envSidecarPort !== null && !Number.isNaN(envSidecarPort)) {
+    primaryRequestedPort = envSidecarPort;
+    if (opts.standalonePort !== undefined) {
+      secondaryRequestedPort = Number(opts.standalonePort) || 0;
+    } else if (!Number.isNaN(envStandalonePort) && envStandalonePort > 0 && envStandalonePort !== primaryRequestedPort) {
+      secondaryRequestedPort = envStandalonePort;
+    }
+  } else {
+    primaryRequestedPort = !Number.isNaN(envStandalonePort) && envStandalonePort > 0 ? envStandalonePort : 8790;
+    secondaryRequestedPort = 0;
+  }
+
+  const db = createDatabase(dataDir);
+  const sseHub = createSseHub({
+    maxClientsPerPort: opts.maxSseClientsPerPort ?? 2,
+  });
+
+  function getLocalLlmConfig() {
+    const stored = db.getSetting('local_llm', null);
+    return resolveLocalConfig(stored);
+  }
+
+  function serializeLocalSettings(cfg) {
+    const hasApiKey = Boolean(cfg.apiKey);
+    return {
+      preset: cfg.preset,
+      baseUrl: cfg.baseUrl,
+      hasApiKey,
+      apiKeyMasked: hasApiKey ? maskApiKey(cfg.apiKey) : '',
+      presets: Object.values(LOCAL_LLM_PRESETS),
+    };
+  }
+
+  const orchestrator = createOrchestrator({
+    db,
+    dataDir,
+    sseHub,
+    getLocalConfig: getLocalLlmConfig,
+    mockEngine,
+  });
+
+  function resolveCloudEngineKind() {
+    return isAcpAvailable() ? 'acp' : 'none';
+  }
+
+  let primaryPort = 0;
+  let secondaryPort = 0;
+
+  function getStandaloneUrl() {
+    if (secondaryPort > 0) {
+      return `http://${host}:${secondaryPort}/`;
+    }
+    if (primaryPort > 0) {
+      return `http://${host}:${primaryPort}/`;
+    }
+    return null;
+  }
+
+  async function handleRequest(req, res) {
+    const method = (req.method || 'GET').toUpperCase();
+    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    const pathname = parsedUrl.pathname;
+
+    if (pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD') {
+      const hostHeader = String(req.headers.host || '');
+      if (!LOOPBACK_HOST_RE.test(hostHeader)) {
+        sendJson(res, 403, { error: 'Forbidden non-loopback Host header' });
+        return;
+      }
+    }
+
+    if (method === 'GET' || method === 'HEAD') {
+      const staticEntry = STATIC_ROUTES.get(pathname);
+      if (staticEntry) {
+        try {
+          const buf = await fs.readFile(staticEntry.file);
+          res.writeHead(200, {
+            'Content-Type': staticEntry.type,
+            'Cache-Control': 'no-store',
+            'Content-Length': buf.length,
+          });
+          if (method === 'HEAD') {
+            res.end();
+          } else {
+            res.end(buf);
+          }
+        } catch {
+          sendJson(res, 404, { error: 'Static asset not found' });
+        }
+        return;
+      }
+    }
+
+    try {
+      // GET/HEAD /api/media?path=<absPath>
+      if ((method === 'GET' || method === 'HEAD') && pathname === '/api/media') {
+        const rawPath = String(parsedUrl.searchParams.get('path') || '').trim();
+        if (!rawPath || !path.isAbsolute(rawPath)) {
+          sendJson(res, 400, { error: 'Valid absolute path query parameter is required' });
+          return;
+        }
+        const ext = path.extname(rawPath).toLowerCase();
+        const mimeType = ALLOWED_IMAGE_MIME.get(ext);
+        if (!mimeType) {
+          sendJson(res, 403, { error: 'Only allowed image extensions may be served' });
+          return;
+        }
+
+        let resolvedPath;
+        try {
+          resolvedPath = await fs.realpath(path.resolve(rawPath));
+        } catch {
+          sendJson(res, 404, { error: 'Media file not found' });
+          return;
+        }
+
+        const resolvedExt = path.extname(resolvedPath).toLowerCase();
+        const resolvedMime = ALLOWED_IMAGE_MIME.get(resolvedExt);
+        const roots = await resolveSafeRoots();
+        if (!resolvedMime || !roots.some((root) => isPathWithinRoot(resolvedPath, root))) {
+          sendJson(res, 403, { error: 'Access to requested media path is forbidden' });
+          return;
+        }
+
+        let st;
+        try {
+          st = await fs.stat(resolvedPath);
+        } catch {
+          sendJson(res, 404, { error: 'Media file not found' });
+          return;
+        }
+        if (!st.isFile()) {
+          sendJson(res, 404, { error: 'Media target is not a regular file' });
+          return;
+        }
+
+        const buf = await fs.readFile(resolvedPath);
+        res.writeHead(200, {
+          'Content-Type': resolvedMime,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Length': buf.length,
+        });
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(buf);
+        }
+        return;
+      }
+
+      // GET/HEAD /api/avatars/:filename
+      const avatarServeMatch = pathname.match(/^\/api\/avatars\/([^/]+)$/);
+      if ((method === 'GET' || method === 'HEAD') && avatarServeMatch) {
+        const filename = decodeParam(avatarServeMatch[1]);
+        if (!filename || !/^[a-zA-Z0-9._-]+$/.test(filename) || filename.includes('..')) {
+          sendJson(res, 400, { error: 'Invalid avatar filename' });
+          return;
+        }
+        const ext = path.extname(filename).toLowerCase();
+        const mimeType = AVATAR_EXT_MIME.get(ext);
+        if (!mimeType) {
+          sendJson(res, 403, { error: 'Only allowed avatar extensions may be served' });
+          return;
+        }
+        let avatarsRealRoot;
+        let resolvedAvatar;
+        try {
+          avatarsRealRoot = await fs.realpath(AVATARS_DIR);
+          resolvedAvatar = await fs.realpath(path.join(AVATARS_DIR, filename));
+        } catch {
+          sendJson(res, 404, { error: 'Avatar not found' });
+          return;
+        }
+        if (!isPathWithinRoot(resolvedAvatar, avatarsRealRoot)) {
+          sendJson(res, 403, { error: 'Access to requested avatar path is forbidden' });
+          return;
+        }
+        const buf = await fs.readFile(resolvedAvatar);
+        res.writeHead(200, {
+          'Content-Type': mimeType,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Length': buf.length,
+        });
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(buf);
+        }
+        return;
+      }
+
+      // GET /api/health
+      if (method === 'GET' && pathname === '/api/health') {
+        const cloudEngine = resolveCloudEngineKind();
+        const localCfg = getLocalLlmConfig();
+        sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          startedAt,
+          cloudEngine,
+          acpAvailable: isAcpAvailable(),
+          acpBin: resolveAcpBinary() || null,
+          localWebSearchAvailable: isLocalWebSearchAvailable(),
+          localSettings: serializeLocalSettings(localCfg),
+          mockEngine,
+          port: primaryPort,
+          standalonePort: secondaryPort || null,
+          standaloneUrl: getStandaloneUrl(),
+          sseClients: sseHub.clientCount(),
+          activeRunsCount: orchestrator.getActiveRuns().length,
+          pendingPermissionsCount: orchestrator.getPendingPermissions().length,
+        });
+        return;
+      }
+
+      // POST /api/system/restart
+      if (method === 'POST' && pathname === '/api/system/restart') {
+        sendJson(res, 202, {
+          ok: true,
+          restarting: true,
+          pid: process.pid,
+          startedAt,
+        });
+        if (onRestart) {
+          setImmediate(() => onRestart());
+        } else {
+          setTimeout(async () => {
+            try {
+              await close();
+            } finally {
+              process.exit(0);
+            }
+          }, 120);
+        }
+        return;
+      }
+
+      // GET /api/settings/local-llm & PATCH /api/settings/local-llm
+      if (pathname === '/api/settings/local-llm') {
+        if (method === 'GET') {
+          const cfg = getLocalLlmConfig();
+          sendJson(res, 200, serializeLocalSettings(cfg));
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const current = getLocalLlmConfig();
+          const nextPresetRaw = String(body.preset ?? current.preset).trim().toLowerCase();
+          const preset = Object.prototype.hasOwnProperty.call(LOCAL_LLM_PRESETS, nextPresetRaw)
+            ? nextPresetRaw
+            : 'custom';
+
+          let nextBaseUrl = current.baseUrl;
+          if (body.baseUrl !== undefined && String(body.baseUrl).trim()) {
+            const candidate = normalizeLocalBaseUrl(body.baseUrl);
+            let parsed;
+            try {
+              parsed = new URL(candidate);
+            } catch {
+              sendJson(res, 400, { error: 'Invalid baseUrl format' });
+              return;
+            }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              sendJson(res, 400, { error: 'baseUrl must use http:// or https://' });
+              return;
+            }
+            nextBaseUrl = candidate;
+          } else if (body.preset && LOCAL_LLM_PRESETS[preset] && body.baseUrl === undefined) {
+            nextBaseUrl = LOCAL_LLM_PRESETS[preset].defaultUrl;
+          }
+
+          let nextApiKey = current.apiKey;
+          if (body.clearApiKey === true) {
+            nextApiKey = '';
+          } else if (typeof body.apiKey === 'string') {
+            const trimmed = body.apiKey.trim();
+            if (trimmed !== maskApiKey(current.apiKey)) {
+              nextApiKey = trimmed;
+            }
+          }
+
+          db.setSetting('local_llm', {
+            preset,
+            baseUrl: nextBaseUrl,
+            apiKey: nextApiKey,
+          });
+
+          const updatedCfg = getLocalLlmConfig();
+          const localModels = await listLocalModels({ config: updatedCfg });
+          const payload = {
+            ...serializeLocalSettings(updatedCfg),
+            localLlm: localModels,
+          };
+          sseHub.broadcast('local_settings_updated', payload);
+          sendJson(res, 200, payload);
+          return;
+        }
+      }
+
+      // POST /api/settings/lang
+      if (method === 'POST' && pathname === '/api/settings/lang') {
+        const body = await readJsonBody(req);
+        const lang = body.lang === 'zh' ? 'zh' : 'en';
+        db.setSetting('ui_lang', lang);
+        sendJson(res, 200, { ok: true, lang });
+        return;
+      }
+
+      // GET /api/local/models (and alias /api/omlx/models)
+      if (method === 'GET' && (pathname === '/api/local/models' || pathname === '/api/omlx/models')) {
+        const localModels = await listLocalModels({ config: getLocalLlmConfig() });
+        sendJson(res, 200, localModels);
+        return;
+      }
+
+      // GET /api/bootstrap
+      if (method === 'GET' && pathname === '/api/bootstrap') {
+        const entities = db.listEntities();
+        const messagesByThread = {};
+        for (const entity of entities) {
+          messagesByThread[entity.id] = db.getMessages(entity.id);
+        }
+        const localCfg = getLocalLlmConfig();
+        const localLlm = await listLocalModels({ config: localCfg });
+        const cloudEngine = resolveCloudEngineKind();
+        sendJson(res, 200, {
+          entities,
+          messagesByThread,
+          cloudEngine,
+          acpAvailable: isAcpAvailable(),
+          acpBin: resolveAcpBinary() || null,
+          acpModels: getAcpAvailableModels(),
+          localWebSearchAvailable: isLocalWebSearchAvailable(),
+          localSettings: serializeLocalSettings(localCfg),
+          localLlm,
+          omlx: localLlm,
+          uiLang: db.getSetting('ui_lang', null),
+          mockEngine,
+          standaloneUrl: getStandaloneUrl(),
+          activeRuns: orchestrator.getActiveRuns(),
+          pendingPermissions: orchestrator.getPendingPermissions(),
+        });
+        return;
+      }
+
+      // GET /api/events (SSE)
+      if (method === 'GET' && pathname === '/api/events') {
+        sseHub.addClient(req, res);
+        return;
+      }
+
+      // POST /api/groups
+      if (method === 'POST' && pathname === '/api/groups') {
+        const body = await readJsonBody(req);
+        const name = String(body.name || '').trim();
+        if (!name) {
+          sendJson(res, 400, { error: 'Group name is required' });
+          return;
+        }
+        const members = Array.isArray(body.members) ? body.members : ['chief'];
+        const time = nowHHMM();
+        const created = db.createGroup({
+          id: body.id ? String(body.id).trim() : undefined,
+          name,
+          subtitle: body.subtitle ? String(body.subtitle).trim() : undefined,
+          members,
+          lastTime: time,
+        });
+        sseHub.broadcast('bot_created', { bot: created, entity: created });
+        sendJson(res, 201, { group: created, entity: created });
+        return;
+      }
+
+      // POST /api/bots
+      if (method === 'POST' && pathname === '/api/bots') {
+        const body = await readJsonBody(req);
+        if (body.kind === 'group') {
+          const name = String(body.name || '').trim();
+          if (!name) {
+            sendJson(res, 400, { error: 'Group name is required' });
+            return;
+          }
+          const created = db.createGroup({
+            id: body.id ? String(body.id).trim() : undefined,
+            name,
+            subtitle: body.subtitle ? String(body.subtitle).trim() : undefined,
+            members: Array.isArray(body.members) ? body.members : ['chief'],
+            lastTime: nowHHMM(),
+          });
+          sseHub.broadcast('bot_created', { bot: created, entity: created });
+          sendJson(res, 201, { bot: created, entity: created });
+          return;
+        }
+
+        const name = String(body.name || '').trim();
+        if (!name) {
+          sendJson(res, 400, { error: 'Bot name is required' });
+          return;
+        }
+
+        const lang = db.getSetting('ui_lang', 'en') === 'zh' ? 'zh' : 'en';
+        const isZh = lang === 'zh';
+        const existing = db.listEntities();
+        const palette = BOT_PALETTES[existing.length % BOT_PALETTES.length];
+        const role = String(body.role || (isZh ? '垂直领域专员' : 'Domain Specialist')).trim();
+        const tone = String(
+          body.tone || (isZh ? '结论先行，聚焦事实与可执行建议。' : 'Direct, factual, actionable.')
+        ).trim();
+        const engine = normalizeEngineKind(body.engine || 'acp');
+        const model = String(
+          body.model || (engine === 'local' ? '' : 'gemini-4-hydrogen-high')
+        ).trim();
+        const keywords = String(body.keywords || name).trim();
+        const sandbox = body.sandbox === undefined ? 1 : body.sandbox ? 1 : 0;
+        const id = body.id
+          ? String(body.id).trim()
+          : `custom_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+        const time = nowHHMM();
+
+        const previewCopy = isZh ? `你好，我是${name}` : `Hi, I am ${name}`;
+        const created = db.createBot({
+          id,
+          kind: 'bot',
+          name,
+          short: body.short ? String(body.short).trim() : undefined,
+          role,
+          subtitle: `${isZh ? '在线' : 'Online'} · ${role}`,
+          color: body.color || palette.color,
+          bg1: body.bg1 || palette.bg1,
+          bg2: body.bg2 || palette.bg2,
+          pinned: 0,
+          unread: 0,
+          lastTime: time,
+          lastPreview: previewCopy,
+          engine,
+          model,
+          tone,
+          sandbox,
+          skills: Array.isArray(body.skills) ? body.skills : [],
+          keywords,
+          members: [],
+          custom: 1,
+        });
+
+        await Promise.resolve(writeBotPromptFile(dataDir, created, lang));
+
+        const updatedBoard = db.getEntity('grp_board');
+        if (updatedBoard) {
+          sseHub.broadcast('entity_updated', { entity: updatedBoard });
+        }
+
+        const welcomeText = isZh
+          ? `你好，我是新创建的专员「${name}」，职责为：${role}（关键词：${keywords}）。\n\n你可以直接在这里和我对话，也可以由首席统一派单。`
+          : `Hi, I am "${name}" (${role}; keywords: ${keywords}).\n\nYou can chat with me 1-on-1 here, or delegate tasks via Chief.`;
+
+        const welcomeMsg = db.addMessage({
+          threadId: created.id,
+          role: 'bot',
+          senderId: created.id,
+          type: 'text',
+          text: welcomeText,
+          time,
+          updatePreview: false,
+          incrementUnread: false,
+        });
+
+        db.updateBot(created.id, {
+          unread: 1,
+          lastTime: time,
+          lastPreview: previewCopy,
+        });
+
+        const freshBot = db.getEntity(created.id) || created;
+        sseHub.broadcast('bot_created', { bot: freshBot, entity: freshBot });
+        sseHub.broadcast('message_added', { threadId: freshBot.id, message: welcomeMsg });
+
+        sendJson(res, 201, { bot: freshBot, entity: freshBot });
+        return;
+      }
+
+      // POST /api/bots/:id/reset
+      const resetMatch = pathname.match(/^\/api\/bots\/([^/]+)\/reset$/);
+      if (method === 'POST' && resetMatch) {
+        const botId = decodeParam(resetMatch[1]);
+        const existing = db.getEntity(botId);
+        if (!existing) {
+          sendJson(res, 404, { error: 'Bot not found' });
+          return;
+        }
+        const updated = db.resetBotConversation(botId) || db.getEntity(botId);
+        sseHub.broadcast('entity_updated', { entity: updated });
+        sendJson(res, 200, { ok: true, bot: updated, entity: updated });
+        return;
+      }
+
+      // POST /api/bots/:id/avatar & DELETE /api/bots/:id/avatar
+      const avatarMatch = pathname.match(/^\/api\/bots\/([^/]+)\/avatar$/);
+      if (avatarMatch) {
+        const botId = decodeParam(avatarMatch[1]);
+        const existing = db.getEntity(botId);
+        if (!existing) {
+          sendJson(res, 404, { error: 'Bot not found' });
+          return;
+        }
+
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const dataUrl = String(body?.dataUrl || '').trim();
+          const m = dataUrl.match(/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/);
+          if (!m) {
+            sendJson(res, 400, { error: 'Invalid avatar image dataUrl (PNG, JPG, WebP, or GIF required)' });
+            return;
+          }
+          const spec = ALLOWED_AVATAR_TYPES[m[1]];
+          if (!spec) {
+            sendJson(res, 400, { error: 'Unsupported avatar MIME type' });
+            return;
+          }
+          const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+          if (!buf.length || buf.length > 1024 * 1024) {
+            sendJson(res, 400, { error: 'Avatar image must be between 1 byte and 1MB' });
+            return;
+          }
+          if (!spec.check(buf)) {
+            sendJson(res, 400, { error: 'Avatar image binary header does not match MIME type' });
+            return;
+          }
+
+          await fs.mkdir(AVATARS_DIR, { recursive: true });
+          const safeId = String(botId).replace(/[^a-zA-Z0-9_-]/g, '_');
+          const filename = `${safeId}-${Date.now()}.${spec.ext}`;
+          await fs.writeFile(path.join(AVATARS_DIR, filename), buf);
+          await deleteAvatarFileIfManaged(existing.avatarUrl);
+
+          const avatarUrl = `/api/avatars/${filename}`;
+          const updated = db.updateBot(botId, { avatarUrl }) || db.getEntity(botId);
+          sseHub.broadcast('entity_updated', { entity: updated });
+          sendJson(res, 200, { ok: true, avatarUrl, bot: updated, entity: updated });
+          return;
+        }
+
+        if (method === 'DELETE') {
+          await deleteAvatarFileIfManaged(existing.avatarUrl);
+          const updated = db.updateBot(botId, { avatarUrl: '' }) || db.getEntity(botId);
+          sseHub.broadcast('entity_updated', { entity: updated });
+          sendJson(res, 200, { ok: true, bot: updated, entity: updated });
+          return;
+        }
+      }
+
+      // PATCH /api/bots/:id & DELETE /api/bots/:id
+      const botMatch = pathname.match(/^\/api\/bots\/([^/]+)$/);
+      if (botMatch) {
+        const botId = decodeParam(botMatch[1]);
+
+        if (method === 'PATCH') {
+          const existing = db.getEntity(botId);
+          if (!existing) {
+            sendJson(res, 404, { error: 'Bot not found' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const patch = {};
+          const allowed = [
+            'name',
+            'role',
+            'tone',
+            'engine',
+            'model',
+            'keywords',
+            'sandbox',
+            'subtitle',
+            'skills',
+            'pinned',
+            'members',
+            'color',
+            'bg1',
+            'bg2',
+          ];
+          for (const key of allowed) {
+            if (body[key] !== undefined) {
+              patch[key] = key === 'sandbox' ? (body[key] ? 1 : 0) : body[key];
+            }
+          }
+          for (const colorKey of ['color', 'bg1', 'bg2']) {
+            if (patch[colorKey] !== undefined) {
+              const cleanHex = String(patch[colorKey] || '').trim();
+              if (!HEX_COLOR_RE.test(cleanHex)) {
+                sendJson(res, 400, { error: `Invalid hex color for ${colorKey}` });
+                return;
+              }
+              patch[colorKey] = cleanHex;
+            }
+          }
+          if (patch.name !== undefined) {
+            const cleanName = String(patch.name).trim();
+            if (cleanName) {
+              patch.name = cleanName;
+              patch.short = cleanName.slice(0, 2);
+            } else {
+              delete patch.name;
+            }
+          }
+          if (patch.engine !== undefined) {
+            patch.engine = normalizeEngineKind(patch.engine);
+            if ((existing.kind === 'chief' || botId === 'chief') && patch.engine === 'local') {
+              sendJson(res, 400, {
+                error: 'Chief Orchestrator requires Official Antigravity ACP (cloud) engine',
+              });
+              return;
+            }
+          }
+          if (patch.role !== undefined && patch.subtitle === undefined && existing.kind === 'bot') {
+            const isZh = db.getSetting('ui_lang', 'en') === 'zh';
+            patch.subtitle = `${isZh ? '在线' : 'Online'} · ${String(patch.role).trim()}`;
+          }
+          if (existing.kind === 'group' && patch.members !== undefined && patch.role === undefined) {
+            patch.role = `${Array.isArray(patch.members) ? patch.members.length : 0} members`;
+          }
+
+          const shouldResetSession = Boolean(
+            existing.agyConversationId &&
+              ((patch.model !== undefined && patch.model !== existing.model) ||
+                (patch.engine !== undefined && patch.engine !== existing.engine))
+          );
+
+          let updated = db.updateBot(botId, patch) || db.getEntity(botId);
+          let sessionReset = false;
+          if (shouldResetSession) {
+            updated = db.resetBotConversation(botId) || db.getEntity(botId);
+            sessionReset = true;
+          }
+          if (updated && updated.kind !== 'group') {
+            const lang = db.getSetting('ui_lang', 'en') === 'zh' ? 'zh' : 'en';
+            await Promise.resolve(writeBotPromptFile(dataDir, updated, lang));
+          }
+          sseHub.broadcast('entity_updated', { entity: updated });
+          sendJson(res, 200, { bot: updated, entity: updated, sessionReset });
+          return;
+        }
+
+        if (method === 'DELETE') {
+          const existing = db.getEntity(botId);
+          if (!existing) {
+            sendJson(res, 404, { error: 'Bot not found' });
+            return;
+          }
+          if (existing.kind === 'chief' || existing.id === 'chief') {
+            sendJson(res, 400, { error: 'Cannot delete Chief orchestrator' });
+            return;
+          }
+
+          db.deleteBot(botId);
+          await deleteAvatarFileIfManaged(existing.avatarUrl);
+
+          const updatedBoard = db.getEntity('grp_board');
+          if (updatedBoard) {
+            sseHub.broadcast('entity_updated', { entity: updatedBoard });
+          }
+
+          const safeId = String(botId).replace(/[^a-zA-Z0-9_-]/g, '_');
+          const promptPath = path.join(dataDir, 'prompts', `${safeId}.md`);
+          await fs.rm(promptPath, { force: true }).catch(() => {});
+
+          sseHub.broadcast('bot_deleted', { id: botId, botId });
+          sendJson(res, 200, { ok: true, id: botId });
+          return;
+        }
+      }
+
+      // POST /api/uploads
+      if (method === 'POST' && pathname === '/api/uploads') {
+        const body = await readJsonBody(req, 12 * 1024 * 1024);
+        const rawName = String(body?.name || 'file').trim();
+        let mimeType = String(body?.mimeType || '').trim().toLowerCase();
+        let base64Payload = String(body?.dataBase64 || '').trim();
+        if (!base64Payload && body?.dataUrl) {
+          const dm = String(body.dataUrl).trim().match(/^data:([^;]+);base64,([A-Za-z0-9+/=\s]+)$/);
+          if (dm) {
+            mimeType = mimeType || dm[1].toLowerCase();
+            base64Payload = dm[2];
+          }
+        }
+        if (!base64Payload) {
+          sendJson(res, 400, { error: 'Attachment payload is required' });
+          return;
+        }
+        const cleanBase64 = base64Payload.replace(/\s+/g, '');
+        const buf = Buffer.from(cleanBase64, 'base64');
+        if (!buf.length || buf.length > MAX_UPLOAD_BYTES) {
+          sendJson(res, 400, { error: 'Attachment must be between 1 byte and 8MB' });
+          return;
+        }
+
+        const baseName = path.basename(rawName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+        const ext = path.extname(baseName).toLowerCase().replace(/[^a-z0-9.]/g, '').slice(0, 16);
+        const stem = (ext ? baseName.slice(0, -ext.length) : baseName).replace(/[^a-zA-Z0-9._\u4e00-\u9fff-]/g, '_').slice(0, 60) || 'file';
+        const displayName = `${stem}${ext}`;
+        const safeFileName = (stem.replace(/[^\x20-\x7e]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'file') + ext;
+
+        const avatarImgSpec = ALLOWED_AVATAR_TYPES[mimeType];
+        const isImage = Boolean(avatarImgSpec && avatarImgSpec.check(buf));
+        const isText = !isImage && isTextAttachment(buf, ext, mimeType);
+
+        await fs.mkdir(UPLOADS_DIR, { recursive: true });
+        const id = `att_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+        const diskName = `${id}-${safeFileName}`;
+        const filePath = path.join(UPLOADS_DIR, diskName);
+        await fs.writeFile(filePath, buf);
+
+        sendJson(res, 201, {
+          ok: true,
+          attachment: {
+            id,
+            name: displayName,
+            path: filePath,
+            mimeType: mimeType || (isImage ? avatarImgSpec.mime : 'application/octet-stream'),
+            size: buf.length,
+            kind: isImage ? 'image' : 'file',
+            isText,
+          },
+        });
+        return;
+      }
+
+      // POST /api/threads/chief/ingest
+      if (method === 'POST' && pathname === '/api/threads/chief/ingest') {
+        const body = await readJsonBody(req);
+        if (!body.text || !String(body.text).trim()) {
+          sendJson(res, 400, { error: 'Ingest text is required' });
+          return;
+        }
+        const result = orchestrator.ingestToChief({
+          fromBotId: body.fromBotId,
+          text: body.text,
+        });
+        sendJson(res, 200, { ok: true, message: result.message, entity: result.entity });
+        return;
+      }
+
+      // GET /api/threads/:id/messages & POST /api/threads/:id/messages
+      const threadMsgMatch = pathname.match(/^\/api\/threads\/([^/]+)\/messages$/);
+      if (threadMsgMatch) {
+        const threadId = decodeParam(threadMsgMatch[1]);
+        const entity = db.getEntity(threadId);
+        if (!entity) {
+          sendJson(res, 404, { error: 'Thread not found' });
+          return;
+        }
+
+        if (method === 'GET') {
+          const messages = db.getMessages(threadId);
+          sendJson(res, 200, { threadId, messages });
+          return;
+        }
+
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const text = String(body.text || '').trim();
+          const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
+          if (!text && rawAttachments.length === 0) {
+            sendJson(res, 400, { error: 'Message text or attachment is required' });
+            return;
+          }
+          if (rawAttachments.length > 5) {
+            sendJson(res, 400, { error: 'Maximum 5 attachments per message' });
+            return;
+          }
+
+          const validatedAttachments = [];
+          if (rawAttachments.length > 0) {
+            let uploadsRealRoot;
+            try {
+              uploadsRealRoot = await fs.realpath(UPLOADS_DIR);
+            } catch {
+              sendJson(res, 400, { error: 'Invalid attachment reference' });
+              return;
+            }
+            for (const att of rawAttachments) {
+              const rawAttPath = String(att?.path || '').trim();
+              if (!rawAttPath || !path.isAbsolute(rawAttPath)) {
+                sendJson(res, 400, { error: 'Invalid attachment path' });
+                return;
+              }
+              let resolvedAttPath;
+              try {
+                resolvedAttPath = await fs.realpath(path.resolve(rawAttPath));
+              } catch {
+                sendJson(res, 400, { error: 'Attachment file not found' });
+                return;
+              }
+              if (!isPathWithinRoot(resolvedAttPath, uploadsRealRoot)) {
+                sendJson(res, 400, { error: 'Attachment path is outside uploads directory' });
+                return;
+              }
+              const st = await fs.stat(resolvedAttPath).catch(() => null);
+              if (!st || !st.isFile()) {
+                sendJson(res, 400, { error: 'Attachment is not a valid file' });
+                return;
+              }
+              validatedAttachments.push({
+                id: String(att?.id || '').slice(0, 64),
+                name: String(att?.name || path.basename(resolvedAttPath)).slice(0, 120),
+                path: resolvedAttPath,
+                mimeType: String(att?.mimeType || 'application/octet-stream').slice(0, 120),
+                size: Number(att?.size || st.size || 0),
+                kind: att?.kind === 'image' ? 'image' : 'file',
+                isText: Boolean(att?.isText),
+              });
+            }
+          }
+
+          const result = orchestrator.handleUserMessage(threadId, text, {
+            lang: body.lang,
+            attachments: validatedAttachments,
+          });
+          sendJson(res, result?.cleared ? 200 : 202, result);
+          return;
+        }
+      }
+
+      // POST /api/threads/:id/read
+      const threadReadMatch = pathname.match(/^\/api\/threads\/([^/]+)\/read$/);
+      if (method === 'POST' && threadReadMatch) {
+        const threadId = decodeParam(threadReadMatch[1]);
+        const existing = db.getEntity(threadId);
+        if (!existing) {
+          sendJson(res, 404, { error: 'Thread not found' });
+          return;
+        }
+        const updated = db.markRead(threadId) || db.getEntity(threadId);
+        sseHub.broadcast('entity_updated', { entity: updated });
+        sendJson(res, 200, { ok: true, entity: updated });
+        return;
+      }
+
+      // POST /api/threads/:id/clear
+      const threadClearMatch = pathname.match(/^\/api\/threads\/([^/]+)\/clear$/);
+      if (method === 'POST' && threadClearMatch) {
+        const threadId = decodeParam(threadClearMatch[1]);
+        const existing = db.getEntity(threadId);
+        if (!existing) {
+          sendJson(res, 404, { error: 'Thread not found' });
+          return;
+        }
+        const result = orchestrator.clearThread(threadId);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      // POST /api/permissions/:id
+      const permMatch = pathname.match(/^\/api\/permissions\/([^/]+)$/);
+      if (method === 'POST' && permMatch) {
+        const permId = decodeParam(permMatch[1]);
+        const body = await readJsonBody(req);
+        const result = orchestrator.resolvePermission(permId, {
+          optionId: body.optionId,
+          cancelled: Boolean(body.cancelled),
+        });
+        if (!result.ok) {
+          sendJson(res, 404, { error: 'Permission request not found or already resolved' });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // POST /api/runs/:id/cancel
+      const cancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
+      if (method === 'POST' && cancelMatch) {
+        const runId = decodeParam(cancelMatch[1]);
+        const result = orchestrator.cancelRun(runId);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      const code = err?.statusCode || 500;
+      sendJson(res, code, { error: err?.message || 'Internal server error' });
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: err?.message || 'Unhandled server error' });
+      }
+    });
+  });
+
+  primaryPort = await listenOn(server, primaryRequestedPort, host);
+
+  let secondaryServer = null;
+  if (secondaryRequestedPort > 0 && secondaryRequestedPort !== primaryPort) {
+    const candidate = http.createServer((req, res) => {
+      handleRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: err?.message || 'Unhandled server error' });
+        }
+      });
+    });
+
+    try {
+      secondaryPort = await listenOn(candidate, secondaryRequestedPort, host);
+      secondaryServer = candidate;
+    } catch (err) {
+      if (err && err.code === 'EADDRINUSE') {
+        console.warn(
+          `[agy-bot] Standalone port ${secondaryRequestedPort} is already in use; continuing on primary port ${primaryPort}.`
+        );
+      } else {
+        console.warn(
+          `[agy-bot] Failed to bind standalone port ${secondaryRequestedPort}: ${err?.message || err}`
+        );
+      }
+    }
+  }
+
+  let closed = false;
+  async function close() {
+    if (closed) return;
+    closed = true;
+
+    await orchestrator.shutdown();
+
+    sseHub.closeAll();
+    await Promise.all([closeHttpServer(server), closeHttpServer(secondaryServer)]);
+    try {
+      db.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+
+  return {
+    server,
+    secondaryServer,
+    port: primaryPort,
+    standalonePort: secondaryPort || null,
+    url: `http://${host}:${primaryPort}/`,
+    standaloneUrl: getStandaloneUrl(),
+    db,
+    sseHub,
+    orchestrator,
+    dataDir,
+    close,
+  };
+}
+
+const isMainEntry =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainEntry) {
+  startServer()
+    .then((instance) => {
+      console.log(
+        `[agy-bot] Listening on ${instance.url}` +
+          (instance.secondaryServer ? ` and standalone ${instance.standaloneUrl}` : '') +
+          ` (dataDir=${instance.dataDir}, acp=${isAcpAvailable()}, mock=${process.env.AGY_BOT_MOCK_ENGINE === '1'})`
+      );
+
+      let shuttingDown = false;
+      const shutdown = async (signal) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[agy-bot] Received ${signal}, shutting down...`);
+        await instance.close();
+        process.exit(0);
+      };
+
+      process.on('SIGINT', () => shutdown('SIGINT'));
+      process.on('SIGTERM', () => shutdown('SIGTERM'));
+    })
+    .catch((err) => {
+      console.error('[agy-bot] Failed to start server:', err);
+      process.exit(1);
+    });
+}
