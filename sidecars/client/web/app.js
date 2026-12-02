@@ -2616,7 +2616,7 @@
     }
   }
 
-  function buildLocalEndpointSectionHtml() {
+  function buildLocalEndpointSectionHtml(hidden = false) {
     const cfg = state.localSettings || {};
     const presets = Array.isArray(cfg.presets) && cfg.presets.length ? cfg.presets : DEFAULT_LOCAL_PRESETS;
     const statusText = state.localAvailable
@@ -2624,7 +2624,7 @@
       : t('localSavedOffline', { url: cfg.baseUrl || 'http://127.0.0.1:8000' });
 
     return `
-      <div class="drawer-section" id="inspector-local-endpoint-section">
+      <div class="drawer-section${hidden ? ' hidden' : ''}" id="inspector-local-endpoint-section">
         <div class="drawer-section-title">${escapeHtml(t('localEndpointSection'))}</div>
         <form id="local-endpoint-form" class="drawer-form">
           <div class="drawer-field">
@@ -2821,7 +2821,7 @@
           </form>
         </div>
 
-        ${isChief ? '' : buildLocalEndpointSectionHtml()}
+        ${isChief ? '' : buildLocalEndpointSectionHtml(engine !== 'local')}
 
         <div class="drawer-section">
           <div class="drawer-section-title">${escapeHtml(t('sessionSection'))}</div>
@@ -3048,7 +3048,15 @@
             statusEl.textContent = msg;
             statusEl.classList.toggle('ok', state.localAvailable);
           }
+          const prevEngine = document.getElementById('inspector-engine')?.value;
           renderInspector();
+          if (prevEngine && prevEngine !== normalizeEngine(entity.engine)) {
+            const restoredEngineEl = document.getElementById('inspector-engine');
+            if (restoredEngineEl) {
+              restoredEngineEl.value = prevEngine;
+              restoredEngineEl.dispatchEvent(new Event('change'));
+            }
+          }
           renderChatHeader();
           showToast(msg);
         } catch (err) {
@@ -3069,6 +3077,7 @@
       const acpCustomWrap = document.getElementById('inspector-acp-custom-wrap');
       const localSelectWrap = document.getElementById('inspector-local-select-wrap');
       const customWrap = document.getElementById('inspector-model-custom-wrap');
+      const localEndpointSection = document.getElementById('inspector-local-endpoint-section');
       const modelSelectEl = document.getElementById('inspector-model-select');
       const acpCustomEl = document.getElementById('inspector-acp-custom');
       const localSelectEl = document.getElementById('inspector-local-select');
@@ -3089,6 +3098,9 @@
         );
         if (acpCustomWrap) {
           acpCustomWrap.classList.toggle('hidden', isLocal || modelSelectEl.value !== '__custom__');
+        }
+        if (localEndpointSection) {
+          localEndpointSection.classList.toggle('hidden', !isLocal);
         }
       };
 
