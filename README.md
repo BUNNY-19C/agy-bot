@@ -46,28 +46,42 @@ Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL p
 
 ## Installation
 
-### Option 1: Install from GitHub Clone (Recommended)
+### Option 1: Git Clone Directly into Antigravity Plugins (Recommended)
 
-Clone directly into your Antigravity global plugins directory:
+Clone the repository directly into your Antigravity global plugins directory (supports one-command `git pull` upgrades later):
 
 ```bash
 mkdir -p ~/.gemini/config/plugins
 git clone https://github.com/JerryXiong/agy-bot ~/.gemini/config/plugins/agy-bot
 ```
 
-Validate the plugin manifest strictly:
+### Option 2: Install from a Release `.zip` (No Git Required)
+
+Download the latest `agy-bot-v*.zip` from [GitHub Releases](https://github.com/JerryXiong/agy-bot/releases/latest) (`plugin.json` is at the archive root) and extract it directly into `~/.gemini/config/plugins/agy-bot`:
+
+```bash
+mkdir -p ~/.gemini/config/plugins/agy-bot
+unzip -o agy-bot-v*.zip -d ~/.gemini/config/plugins/agy-bot
+```
+
+*(Alternatively, unzip into any temporary folder such as `./agy-bot-release` and run `agy plugin install ./agy-bot-release`.)*
+
+### Option 3: Install via `agy plugin install` from a Local Source Directory
+
+If you cloned or extracted the plugin source into a separate working directory (for example `~/workspace/agy-bot` for local development or modifications), pass **that source directory** to `agy plugin install`, which copies and registers it into `~/.gemini/config/plugins/agy-bot`:
+
+```bash
+git clone https://github.com/JerryXiong/agy-bot ~/workspace/agy-bot
+agy plugin install ~/workspace/agy-bot
+```
+
+### Verify & Enable
 
 ```bash
 agy plugin validate ~/.gemini/config/plugins/agy-bot --strict
 ```
 
 Enable **Agy Bot** in Antigravity Customizations (or ask the Antigravity agent `"Open Agy Bot"`). The panel docks in the Aux Pane and also runs as a full standalone window at `http://127.0.0.1:8790`.
-
-### Option 2: Install via `agy plugin install`
-
-```bash
-agy plugin install ~/.gemini/config/plugins/agy-bot
-```
 
 ## Updating (Preserving Your Data)
 
@@ -78,7 +92,7 @@ Plugin code (`~/.gemini/config/plugins/agy-bot/`) and user data (`~/.gemini/anti
   cd ~/.gemini/config/plugins/agy-bot && git pull
   ```
   Then click **Restart** in the Agy Bot header. Your bots, chat history, avatars, and local LLM settings stay intact.
-- **Installed via Release `.zip`**: Unzip the new release archive directly over `~/.gemini/config/plugins/agy-bot/`, then click **Restart**.
+- **Installed via Release `.zip`**: Extract the new release archive directly over `~/.gemini/config/plugins/agy-bot/` (`unzip -o agy-bot-v*.zip -d ~/.gemini/config/plugins/agy-bot`), then click **Restart**.
 - **Reinstalling via `agy plugin uninstall` + `install`**: Back up your data folder before uninstalling (stop the sidecar first so SQLite WAL flushes cleanly):
   ```bash
   cp -a ~/.gemini/antigravity/sidecar_data/agy-bot/client/data /tmp/agy-bot-data-backup

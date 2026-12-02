@@ -48,24 +48,40 @@
 
 ### 方式一：直接克隆到 Antigravity 插件目录（推荐）
 
+将仓库直接克隆到 Antigravity 全局插件目录（后续升级可直接一行 `git pull`）：
+
 ```bash
 mkdir -p ~/.gemini/config/plugins
 git clone https://github.com/JerryXiong/agy-bot ~/.gemini/config/plugins/agy-bot
 ```
 
-执行官方严格校验确认无误：
+### 方式二：通过 Release `.zip` 解压安装（无需 Git）
+
+前往 [GitHub Releases](https://github.com/JerryXiong/agy-bot/releases/latest) 下载最新的 `agy-bot-v*.zip`（压缩包根目录即包含 `plugin.json`），直接解压覆盖到 `~/.gemini/config/plugins/agy-bot`：
+
+```bash
+mkdir -p ~/.gemini/config/plugins/agy-bot
+unzip -o agy-bot-v*.zip -d ~/.gemini/config/plugins/agy-bot
+```
+
+*（也可以先解压到任意本地目录如 `./agy-bot-release`，再执行 `agy plugin install ./agy-bot-release`。）*
+
+### 方式三：通过 `agy plugin install` 安装本地源码目录
+
+如果你把仓库克隆或解压到了单独的工作目录（例如自己在 `~/workspace/agy-bot` 本地开发、改代码），把**该源码目录**传给 `agy plugin install`，CLI 会自动将其复制并注册到 `~/.gemini/config/plugins/agy-bot`：
+
+```bash
+git clone https://github.com/JerryXiong/agy-bot ~/workspace/agy-bot
+agy plugin install ~/workspace/agy-bot
+```
+
+### 校验并启用
 
 ```bash
 agy plugin validate ~/.gemini/config/plugins/agy-bot --strict
 ```
 
 之后在 Antigravity 插件设置中启用 **Agy Bot**（或在对话中让 Agent 打开 Agy Bot）即可停靠右侧边栏使用，同时在 `http://127.0.0.1:8790` 提供完整双栏大窗体验。
-
-### 方式二：通过 `agy plugin install` 安装本地目录
-
-```bash
-agy plugin install ~/.gemini/config/plugins/agy-bot
-```
 
 ## 无损升级（保留数据库与头像）
 
@@ -76,7 +92,7 @@ agy plugin install ~/.gemini/config/plugins/agy-bot
   cd ~/.gemini/config/plugins/agy-bot && git pull
   ```
   拉取完成后在面板右上角点一下 **重启**，所有 Bot、聊天记录、自定义头像与本地模型配置均自动保留。
-- **通过 Release `.zip` 安装**：直接将新版压缩包解压覆盖到 `~/.gemini/config/plugins/agy-bot/`，随后点击 **重启** 即可。
+- **通过 Release `.zip` 安装**：直接将新版压缩包解压覆盖到 `~/.gemini/config/plugins/agy-bot/`（`unzip -o agy-bot-v*.zip -d ~/.gemini/config/plugins/agy-bot`），随后点击 **重启** 即可。
 - **通过 `agy plugin uninstall` + `install` 重装**：先备份数据目录再卸载（建议先关闭/停止 sidecar 确保 SQLite WAL 落盘）：
   ```bash
   cp -a ~/.gemini/antigravity/sidecar_data/agy-bot/client/data /tmp/agy-bot-data-backup
