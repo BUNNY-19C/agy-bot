@@ -22,6 +22,12 @@
 - **交互式权限审批 & 图片大图预览**：直接在对话流内确认或拒绝 ACP 工具调用权限；生成的本地图片支持点击缩略图并全屏 Lightbox 放大查看。
 - **中英双语即时切换**：顶部栏支持 `EN / 中文` 一键切换，词条结构模块化存放在 [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js)，欢迎社区补充日语、葡语等更多语言。
 
+### 官方 ACP 云端模型与会话绑定
+
+![Bot 配置抽屉：官方 Antigravity ACP（Gemini 4 Neon XHigh）与常驻 ACP Session ID 绑定](./docs/images/ui-acp-config.jpg)
+
+> *右侧 Bot 档案与路由面板：可为专员配置官方 Antigravity ACP 模型（如 `Gemini 4 Neon (XHigh)`）、自定义头像与人设规则，并直观查看与一键重置常驻复用的 **ACP Session Binding** 会话 ID。*
+
 <details>
 <summary>深色模式（Dark Mode）预览</summary>
 

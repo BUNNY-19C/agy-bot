@@ -22,6 +22,12 @@ Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL p
 - **Interactive Tool Approval & Image Preview**: Approve or reject ACP tool calls inline in the chat pane, and preview generated local images full-screen via `/api/media` Lightbox.
 - **Bilingual UI (EN / 中文) & Extensible i18n**: Switch live between English and Chinese in the header (`EN / 中文`), with modular locale dictionaries in [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js).
 
+### Official ACP Cloud Model & Session Binding
+
+![Bot Profile & Routing — Official Antigravity ACP (Gemini 4 Neon XHigh) & Persistent ACP Session ID](./docs/images/ui-acp-config.jpg)
+
+> *Per-bot profile drawer showing Official Antigravity ACP (`Gemini 4 Neon (XHigh)`), custom avatar & persona controls, and persistent **ACP Session Binding** (warm resident context reuse with one-click session reset).*
+
 <details>
 <summary>Dark Mode Preview (English UI)</summary>
 
