@@ -225,6 +225,12 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
+function matchesApiToken(candidate, expected) {
+  if (!candidate) return false;
+  const actual = Buffer.from(candidate);
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -315,6 +321,8 @@ export async function startServer(opts = {}) {
   const startedAt = new Date().toISOString();
   const onRestart = typeof opts.onRestart === 'function' ? opts.onRestart : null;
   const allowedHosts = parseAllowedHosts(opts.allowedHosts ?? process.env.AGY_BOT_ALLOWED_HOSTS);
+  const apiToken = Buffer.from(String(opts.apiToken ?? process.env.AGY_BOT_API_TOKEN ?? '').trim());
+  const authRequired = apiToken.length > 0;
   const dataDir = opts.dataDir || resolveDataDir();
   const AVATARS_DIR = path.join(dataDir, 'avatars');
   const UPLOADS_DIR = path.join(dataDir, 'uploads');
@@ -438,6 +446,18 @@ export async function startServer(opts = {}) {
     const method = (req.method || 'GET').toUpperCase();
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = parsedUrl.pathname;
+
+    if (authRequired && pathname.startsWith('/api/')) {
+      const bearer = req.headers.authorization?.match(/^Bearer +(.+)$/i)?.[1];
+      if (!matchesApiToken(bearer, apiToken) && !matchesApiToken(parsedUrl.searchParams.get('token'), apiToken)) {
+        if ((method === 'GET' || method === 'HEAD') && pathname === '/api/health') {
+          sendJson(res, 200, { ok: true, authRequired });
+        } else {
+          sendJson(res, 401, { error: 'Unauthorized' });
+        }
+        return;
+      }
+    }
 
     if (pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD') {
       const hostHeader = String(req.headers.host || '');
@@ -574,12 +594,13 @@ export async function startServer(opts = {}) {
       }
 
       // GET /api/health
-      if (method === 'GET' && pathname === '/api/health') {
+      if ((method === 'GET' || (authRequired && method === 'HEAD')) && pathname === '/api/health') {
         const cloudEngine = resolveCloudEngineKind();
         const localCfg = getLocalLlmConfig();
         const acpProxy = await resolveEffectiveAcpProxy(getAcpProxyConfig());
         sendJson(res, 200, {
           ok: true,
+          authRequired,
           pid: process.pid,
           startedAt,
           cloudEngine,
