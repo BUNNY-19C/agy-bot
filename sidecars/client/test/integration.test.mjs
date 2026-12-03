@@ -255,16 +255,28 @@ test('Chief dynamic bot creation (EN + ZH), parallel delegation without default 
     assert.equal(visibleText, 'Done.');
     assert.equal(actions.length, 1);
 
-    // 2. Ask Chief with 0 specialists first -> no crash, friendly reply
+    // 2. Ask Chief with 0 specialists first -> no crash, friendly reply (+ clientMsgId dedup)
     const soloRes = await apiJson(baseUrl, '/api/threads/chief/messages', {
       method: 'POST',
-      body: JSON.stringify({ text: 'Hello Chief', lang: 'en' }),
+      body: JSON.stringify({ text: 'Hello Chief', lang: 'en', clientMsgId: 'idem-solo-1' }),
     });
     assert.equal(soloRes.status, 202);
+    const soloDup = await apiJson(baseUrl, '/api/threads/chief/messages', {
+      method: 'POST',
+      body: JSON.stringify({ text: 'Hello Chief', lang: 'en', clientMsgId: 'idem-solo-1' }),
+    });
+    assert.equal(soloDup.status, 202);
+    assert.equal(soloDup.body.userMessage.id, soloRes.body.userMessage.id);
+    assert.equal(soloDup.body.runId, soloRes.body.runId);
     await sse.waitFor(
       (e) => e.event === 'message_added' && e.data.threadId === 'chief' && e.data.message.role === 'bot',
       5000,
       'chief direct reply when 0 specialists'
+    );
+    const afterSoloMsgs = await apiJson(baseUrl, '/api/threads/chief/messages');
+    assert.equal(
+      afterSoloMsgs.body.messages.filter((m) => m.role === 'user' && m.text === 'Hello Chief').length,
+      1
     );
 
     // 3. Create specialist 1 via Chief chat (English)

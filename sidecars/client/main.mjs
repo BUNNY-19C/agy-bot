@@ -358,6 +358,21 @@ export async function startServer(opts = {}) {
   const sseHub = createSseHub({
     maxClientsPerPort: opts.maxSseClientsPerPort ?? 2,
   });
+  const recentClientMessages = new Map();
+  const CLIENT_MSG_TTL_MS = 60_000;
+
+  function pruneRecentClientMessages(now = Date.now()) {
+    for (const [k, entry] of recentClientMessages.entries()) {
+      if (now - entry.at > CLIENT_MSG_TTL_MS) {
+        recentClientMessages.delete(k);
+      }
+    }
+    while (recentClientMessages.size > 200) {
+      const oldestKey = recentClientMessages.keys().next().value;
+      if (oldestKey === undefined) break;
+      recentClientMessages.delete(oldestKey);
+    }
+  }
 
   function getLocalLlmConfig() {
     const stored = db.getSetting('local_llm', null);
@@ -711,7 +726,17 @@ export async function startServer(opts = {}) {
 
       // GET /api/events (SSE)
       if (method === 'GET' && pathname === '/api/events') {
-        sseHub.addClient(req, res);
+        const clientId = String(parsedUrl.searchParams.get('clientId') || '').trim().slice(0, 64);
+        const isStandaloneSocket =
+          (secondaryPort > 0 && req.socket?.localPort === secondaryPort) ||
+          (secondaryPort === 0 && envSidecarPort === null);
+        const maxClients =
+          opts.maxSseClientsPerPort !== undefined
+            ? opts.maxSseClientsPerPort
+            : isStandaloneSocket
+              ? 8
+              : 2;
+        sseHub.addClient(req, res, { clientId, maxClients });
         return;
       }
 
@@ -1173,11 +1198,26 @@ export async function startServer(opts = {}) {
             }
           }
 
+          const clientMsgId = String(body.clientMsgId || '').trim().slice(0, 64);
+          const dedupKey = clientMsgId ? `${threadId}:${clientMsgId}` : '';
+          if (dedupKey) {
+            pruneRecentClientMessages();
+            const cached = recentClientMessages.get(dedupKey);
+            if (cached && Date.now() - cached.at <= CLIENT_MSG_TTL_MS) {
+              sendJson(res, cached.status, cached.result);
+              return;
+            }
+          }
+
           const result = orchestrator.handleUserMessage(threadId, text, {
             lang: body.lang,
             attachments: validatedAttachments,
           });
-          sendJson(res, result?.cleared ? 200 : 202, result);
+          const status = result?.cleared ? 200 : 202;
+          if (dedupKey) {
+            recentClientMessages.set(dedupKey, { status, result, at: Date.now() });
+          }
+          sendJson(res, status, result);
           return;
         }
       }

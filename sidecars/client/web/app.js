@@ -118,8 +118,22 @@
   let fallbackPollTimer = null;
   let elapsedTickerTimer = null;
   let toastTimer = null;
+  let lastSseEventAt = 0;
+  let sseWatchdogTimer = null;
 
   const SIDECAR_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+  const SSE_CLIENT_ID = (() => {
+    const key = 'agy_bot_sse_client_id';
+    try {
+      const existing = window.sessionStorage?.getItem(key);
+      if (existing) return existing;
+      const created = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      window.sessionStorage?.setItem(key, created);
+      return created;
+    } catch {
+      return `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+  })();
 
   // --- DOM Elements ---
   const messengerShell = document.getElementById('messenger-shell');
@@ -688,17 +702,38 @@
   }
 
   async function apiFetch(url, options = {}) {
+    const { retryOnNetworkError, ...rawFetchOptions } = options;
+    const method = String(rawFetchOptions.method || 'GET').toUpperCase();
+    const allowRetry =
+      retryOnNetworkError !== undefined ? Boolean(retryOnNetworkError) : method === 'GET' || method === 'HEAD';
+    const maxAttempts = allowRetry ? 2 : 1;
     const headers = {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(rawFetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
       ...(SIDECAR_TOKEN ? { 'X-Sidecar-Token': SIDECAR_TOKEN } : {}),
-      ...(options.headers || {}),
+      ...(rawFetchOptions.headers || {}),
     };
-    const res = await fetch(resolveApiUrl(url), {
-      credentials: 'same-origin',
-      cache: 'no-store',
-      ...options,
-      headers,
-    });
+
+    let res;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        res = await fetch(resolveApiUrl(url), {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          ...rawFetchOptions,
+          headers,
+        });
+        break;
+      } catch (err) {
+        const errMsg = String(err?.message || '');
+        const isTransient =
+          err?.name !== 'AbortError' &&
+          (err instanceof TypeError || /load failed|failed to fetch|networkerror|network request failed/i.test(errMsg));
+        if (!isTransient || attempt >= maxAttempts) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
     const text = await res.text();
     let data = null;
     if (text) {
@@ -2441,10 +2476,12 @@
     if (!entity) return;
 
     sendMsgBtn.disabled = true;
+    const clientMsgId = `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     try {
       const res = await apiFetch(`/api/threads/${encodeURIComponent(entity.id)}/messages`, {
         method: 'POST',
-        body: JSON.stringify({ text, attachments: attList, lang: getLocale() }),
+        retryOnNetworkError: true,
+        body: JSON.stringify({ text, attachments: attList, lang: getLocale(), clientMsgId }),
       });
 
       if (res && res.cleared) {
@@ -2468,9 +2505,16 @@
             label: t('botThinking', { name: getDisplayName(entity) }),
           });
           renderRunStatusBanner();
+          if (!lastSseEventAt) lastSseEventAt = Date.now();
+          ensureSseWatchdog();
         }
       }
     } catch (err) {
+      if (composerInput && composerInput.value === '' && text) {
+        composerInput.value = text;
+        composerInput.style.height = 'auto';
+        composerInput.style.height = `${Math.min(composerInput.scrollHeight, 120)}px`;
+      }
       showToast(t('sendFailedToast', { msg: err.message }));
     } finally {
       sendMsgBtn.disabled = false;
@@ -3619,7 +3663,35 @@
     }
   }
 
+  function stopSseWatchdog() {
+    if (sseWatchdogTimer) {
+      clearInterval(sseWatchdogTimer);
+      sseWatchdogTimer = null;
+    }
+  }
+
+  function ensureSseWatchdog() {
+    if (sseWatchdogTimer || document.hidden) return;
+    sseWatchdogTimer = setInterval(() => {
+      if (document.hidden) {
+        stopSseWatchdog();
+        return;
+      }
+      const silentMs = lastSseEventAt > 0 ? Date.now() - lastSseEventAt : 0;
+      if (state.activeRuns.size > 0 && silentMs > 4000) {
+        refreshSnapshot();
+        if (silentMs > 8000) {
+          connectSse({ force: true });
+        }
+      } else if (state.sseConnected && silentMs > 25000) {
+        connectSse({ force: true });
+        refreshSnapshot();
+      }
+    }, 3000);
+  }
+
   function disconnectSse() {
+    stopSseWatchdog();
     if (eventSource) {
       try {
         eventSource.close();
@@ -3645,13 +3717,13 @@
     }, 4000);
   }
 
-  function connectSse() {
+  function connectSse({ force = false } = {}) {
     if (document.hidden) {
       disconnectSse();
       return;
     }
 
-    if (eventSource && eventSource.readyState === EventSource.OPEN) {
+    if (!force && eventSource && eventSource.readyState === EventSource.OPEN) {
       return;
     }
 
@@ -3666,12 +3738,15 @@
 
     sseSuperseded = false;
     const eventsUrl = new URL('./api/events', window.location.href);
+    eventsUrl.searchParams.set('clientId', SSE_CLIENT_ID);
     if (SIDECAR_TOKEN) {
       eventsUrl.searchParams.set('token', SIDECAR_TOKEN);
     }
     eventSource = new EventSource(eventsUrl.href, { withCredentials: true });
 
     const markSseAlive = () => {
+      lastSseEventAt = Date.now();
+      ensureSseWatchdog();
       const changed = !state.sseConnected || !state.backendReachable;
       state.sseConnected = true;
       state.backendReachable = true;
@@ -3684,6 +3759,10 @@
 
     eventSource.onopen = markSseAlive;
     eventSource.addEventListener('ready', markSseAlive);
+    eventSource.addEventListener('ping', () => {
+      lastSseEventAt = Date.now();
+      if (!state.sseConnected) markSseAlive();
+    });
 
     eventSource.onerror = () => {
       state.sseConnected = false;
@@ -3695,7 +3774,16 @@
       }
     };
 
-    eventSource.addEventListener('superseded', () => {
+    eventSource.addEventListener('superseded', (ev) => {
+      let reason = '';
+      try {
+        reason = JSON.parse(ev.data || '{}')?.reason || '';
+      } catch {
+        // ignore
+      }
+      if (reason === 'replaced') {
+        return;
+      }
       sseSuperseded = true;
       disconnectSse();
       startFallbackPoll();
@@ -3717,6 +3805,7 @@
 
     eventNames.forEach((evName) => {
       eventSource.addEventListener(evName, (ev) => {
+        lastSseEventAt = Date.now();
         if (!state.sseConnected) markSseAlive();
         try {
           const parsed = JSON.parse(ev.data);
@@ -3728,6 +3817,7 @@
     });
 
     eventSource.onmessage = (ev) => {
+      lastSseEventAt = Date.now();
       if (!state.sseConnected) markSseAlive();
       try {
         const parsed = JSON.parse(ev.data);

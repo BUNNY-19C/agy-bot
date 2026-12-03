@@ -598,8 +598,8 @@ test('engine-local.mjs normalizes URLs, ignores legacy OMLX_* env vars, checks o
   }
 });
 
-test('sse-hub.mjs enforces per-port client cap, evicts oldest, and broadcasts events', () => {
-  const hub = createSseHub({ maxClientsPerPort: 2, keepaliveMs: 60000 });
+test('sse-hub.mjs enforces per-port client cap, replaces matching clientId, emits event ping, and broadcasts events', async () => {
+  const hub = createSseHub({ maxClientsPerPort: 2, keepaliveMs: 40 });
 
   function makeMockClient(localPort = 8790) {
     const req = new EventEmitter();
@@ -625,22 +625,40 @@ test('sse-hub.mjs enforces per-port client cap, evicts oldest, and broadcasts ev
   try {
     const c1 = makeMockClient(8790);
     const c2 = makeMockClient(8790);
+    const c1Reconnect = makeMockClient(8790);
     const c3 = makeMockClient(8790);
 
-    hub.addClient(c1.req, c1.res);
+    hub.addClient(c1.req, c1.res, { clientId: 'tab-a' });
     assert.ok(c1.res.chunks.some((ch) => ch.includes('event: ready') && ch.includes('"ok":true')));
-    hub.addClient(c2.req, c2.res);
+    hub.addClient(c2.req, c2.res, { clientId: 'tab-b' });
     assert.equal(hub.clientCount(), 2);
 
-    // Adding c3 on the same port must evict c1 with event: superseded
-    hub.addClient(c3.req, c3.res);
+    // Reconnecting with the same clientId must evict only c1 (reason: "replaced"), leaving c2 alive
+    hub.addClient(c1Reconnect.req, c1Reconnect.res, { clientId: 'tab-a' });
     assert.equal(hub.clientCount(), 2);
     assert.ok(c1.res.writableEnded);
-    assert.ok(c1.res.chunks.some((ch) => ch.includes('event: superseded')));
+    assert.ok(c1.res.chunks.some((ch) => ch.includes('event: superseded') && ch.includes('"replaced"')));
+    assert.ok(!c2.res.writableEnded);
+
+    // Adding a third distinct client on the same port must evict oldest (c2) with reason: "max_clients"
+    hub.addClient(c3.req, c3.res, { clientId: 'tab-c' });
+    assert.equal(hub.clientCount(), 2);
+    assert.ok(c2.res.writableEnded);
+    assert.ok(c2.res.chunks.some((ch) => ch.includes('event: superseded') && ch.includes('"max_clients"')));
 
     hub.broadcast('bot_created', { id: 'coder' });
-    assert.ok(c2.res.chunks.some((ch) => ch.includes('event: bot_created') && ch.includes('"coder"')));
+    assert.ok(c1Reconnect.res.chunks.some((ch) => ch.includes('event: bot_created') && ch.includes('"coder"')));
     assert.ok(c3.res.chunks.some((ch) => ch.includes('event: bot_created') && ch.includes('"coder"')));
+
+    // Keepalive emits named event: ping
+    await new Promise((r) => setTimeout(r, 90));
+    assert.ok(c3.res.chunks.some((ch) => ch.includes('event: ping')));
+
+    // Per-call maxClients override permits higher concurrency on standalone port
+    const c4 = makeMockClient(8790);
+    hub.addClient(c4.req, c4.res, { clientId: 'tab-d', maxClients: 8 });
+    assert.equal(hub.clientCount(), 3);
+    assert.ok(!c1Reconnect.res.writableEnded);
   } finally {
     hub.closeAll();
     assert.equal(hub.clientCount(), 0);

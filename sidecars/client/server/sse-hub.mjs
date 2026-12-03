@@ -3,39 +3,55 @@
  * Pure Node 25 ESM, zero external dependencies.
  */
 
-const KEEPALIVE_INTERVAL_MS = 15_000;
+const KEEPALIVE_INTERVAL_MS = 10_000;
 const DEFAULT_MAX_CLIENTS_PER_PORT = 2;
 
 export function createSseHub({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   maxClientsPerPort = DEFAULT_MAX_CLIENTS_PER_PORT,
 } = {}) {
-  /** @type {Map<import('node:http').ServerResponse, { bucket: string, cleanup: () => void }>} */
+  /** @type {Map<import('node:http').ServerResponse, { bucket: string, clientId: string, cleanup: () => void }>} */
   const clients = new Map();
 
   function isResponseDead(res) {
     return Boolean(res.writableEnded || res.destroyed || res.socket?.destroyed);
   }
 
+  function evictEntry(res, entry, reason = 'max_clients') {
+    try {
+      if (!isResponseDead(res)) {
+        res.write(`event: superseded\ndata: ${JSON.stringify({ reason })}\n\n`);
+        res.end();
+        const sock = res.socket;
+        if (sock && !sock.destroyed && typeof sock.destroy === 'function') {
+          const t = setTimeout(() => {
+            if (!sock.destroyed) sock.destroy();
+          }, 250);
+          if (typeof t.unref === 'function') t.unref();
+        }
+      }
+    } catch {
+      // ignore write/end failures during eviction
+    }
+    entry.cleanup();
+  }
+
+  function evictByClientId(bucket, clientId) {
+    if (!clientId) return false;
+    let evicted = false;
+    for (const [res, entry] of Array.from(clients.entries())) {
+      if (entry.bucket === bucket && entry.clientId === clientId) {
+        evictEntry(res, entry, 'replaced');
+        evicted = true;
+      }
+    }
+    return evicted;
+  }
+
   function evictOldestInBucket(bucket) {
     for (const [res, entry] of clients.entries()) {
       if (entry.bucket !== bucket) continue;
-      try {
-        if (!isResponseDead(res)) {
-          res.write('event: superseded\ndata: {"reason":"max_clients"}\n\n');
-          res.end();
-          const sock = res.socket;
-          if (sock && !sock.destroyed && typeof sock.destroy === 'function') {
-            const t = setTimeout(() => {
-              if (!sock.destroyed) sock.destroy();
-            }, 250);
-            if (typeof t.unref === 'function') t.unref();
-          }
-        }
-      } catch {
-        // ignore write/end failures during eviction
-      }
-      entry.cleanup();
+      evictEntry(res, entry, 'max_clients');
       return true;
     }
     return false;
@@ -56,7 +72,7 @@ export function createSseHub({
         continue;
       }
       try {
-        res.write(': ping\n\n');
+        res.write('event: ping\ndata: {}\n\n');
       } catch {
         entry.cleanup();
       }
@@ -67,11 +83,18 @@ export function createSseHub({
     timer.unref();
   }
 
-  function addClient(req, res) {
+  function addClient(req, res, opts = {}) {
     const bucket = String(req.socket?.localPort || 'default');
-    const cap = Number.isFinite(maxClientsPerPort) && maxClientsPerPort > 0
-      ? Math.floor(maxClientsPerPort)
-      : 0;
+    const clientId = String(opts?.clientId || '').trim().slice(0, 64);
+    const overrideCap =
+      Number.isFinite(opts?.maxClients) && opts.maxClients > 0 ? Math.floor(opts.maxClients) : null;
+    const defaultCap =
+      Number.isFinite(maxClientsPerPort) && maxClientsPerPort > 0 ? Math.floor(maxClientsPerPort) : 0;
+    const cap = overrideCap ?? defaultCap;
+
+    if (clientId) {
+      evictByClientId(bucket, clientId);
+    }
 
     if (cap > 0) {
       while (countBucket(bucket) >= cap) {
@@ -106,7 +129,7 @@ export function createSseHub({
       }
     };
 
-    clients.set(res, { bucket, cleanup });
+    clients.set(res, { bucket, clientId, cleanup });
 
     req.on('close', cleanup);
     req.on('aborted', cleanup);
