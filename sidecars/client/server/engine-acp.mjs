@@ -3,10 +3,203 @@
  * Pure Node ESM, zero external dependencies.
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+
+let defaultProxyConfigGetter = null;
+
+export function setAcpProxyConfigGetter(fn) {
+  defaultProxyConfigGetter = typeof fn === 'function' ? fn : null;
+}
+
+export function validateProxyUrl(raw, { allowEmpty = false } = {}) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    if (allowEmpty) return '';
+    throw new Error('Proxy URL is required');
+  }
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Invalid proxy URL');
+  }
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(parsed.protocol)) {
+    throw new Error('Proxy URL must use http, https, or socks5 protocol');
+  }
+  if (!parsed.hostname) {
+    throw new Error('Proxy URL must include a hostname');
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function normalizeAcpProxyConfig(raw) {
+  const modeRaw = String(raw?.mode || 'auto').trim().toLowerCase();
+  const mode = modeRaw === 'direct' || modeRaw === 'custom' ? modeRaw : 'auto';
+  let customUrl = '';
+  try {
+    customUrl = validateProxyUrl(raw?.customUrl || raw?.url || '', { allowEmpty: true });
+  } catch {
+    customUrl = '';
+  }
+  return { mode, customUrl };
+}
+
+export function parseScutilProxyOutput(text) {
+  const map = new Map();
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const m = rawLine.match(/^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$/);
+    if (m) map.set(m[1], m[2]);
+  }
+  const pick = (enableKey, hostKey, portKey, scheme) => {
+    if (map.get(enableKey) !== '1') return '';
+    const host = String(map.get(hostKey) || '').trim();
+    const port = String(map.get(portKey) || '').trim();
+    if (!host || !port || !/^\d+$/.test(port)) return '';
+    const hostPart = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    return `${scheme}://${hostPart}:${port}`;
+  };
+  return (
+    pick('HTTPSEnable', 'HTTPSProxy', 'HTTPSPort', 'http') ||
+    pick('HTTPEnable', 'HTTPProxy', 'HTTPPort', 'http') ||
+    pick('SOCKSEnable', 'SOCKSProxy', 'SOCKSPort', 'socks5') ||
+    ''
+  );
+}
+
+export async function probeLocalProxyReachable(proxyUrl, timeoutMs = 150) {
+  let parsed;
+  try {
+    parsed = new URL(proxyUrl);
+  } catch {
+    return false;
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+  if (!isLoopback) return true;
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  if (!Number.isFinite(port) || port <= 0) return false;
+  return new Promise((resolve) => {
+    let settled = false;
+    const socket = net.connect({ host: hostname === '::1' ? '::1' : '127.0.0.1', port });
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+export async function resolveEffectiveAcpProxy(rawConfig, env = process.env, platform = process.platform) {
+  const cfg = normalizeAcpProxyConfig(rawConfig);
+  if (cfg.mode === 'direct') {
+    return { mode: 'direct', customUrl: cfg.customUrl, effectiveUrl: '', source: 'direct', detectedUrl: '', reachable: true };
+  }
+  if (cfg.mode === 'custom') {
+    if (!cfg.customUrl) {
+      return { mode: 'custom', customUrl: '', effectiveUrl: '', source: 'none', detectedUrl: '', reachable: false };
+    }
+    const reachable = await probeLocalProxyReachable(cfg.customUrl, 350);
+    return {
+      mode: 'custom',
+      customUrl: cfg.customUrl,
+      effectiveUrl: cfg.customUrl,
+      source: 'custom',
+      detectedUrl: cfg.customUrl,
+      reachable,
+    };
+  }
+
+  let candidate = '';
+  let source = 'none';
+  const envProxy =
+    env.AGY_BOT_UPSTREAM_PROXY ||
+    env.HTTPS_PROXY ||
+    env.https_proxy ||
+    env.HTTP_PROXY ||
+    env.http_proxy ||
+    '';
+  if (String(envProxy).trim()) {
+    try {
+      candidate = validateProxyUrl(envProxy, { allowEmpty: true });
+      if (candidate) source = 'env';
+    } catch {
+      candidate = '';
+    }
+  }
+
+  if (!candidate && platform === 'darwin') {
+    try {
+      const scutilOut = execFileSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 1500 });
+      candidate = parseScutilProxyOutput(scutilOut);
+      if (candidate) source = 'system';
+    } catch {
+      candidate = '';
+    }
+  }
+
+  if (!candidate) {
+    return { mode: 'auto', customUrl: cfg.customUrl, effectiveUrl: '', source: 'none', detectedUrl: '', reachable: true };
+  }
+
+  const reachable = await probeLocalProxyReachable(candidate, 150);
+  if (!reachable) {
+    return {
+      mode: 'auto',
+      customUrl: cfg.customUrl,
+      effectiveUrl: '',
+      source: 'unreachable',
+      detectedUrl: candidate,
+      reachable: false,
+    };
+  }
+
+  return {
+    mode: 'auto',
+    customUrl: cfg.customUrl,
+    effectiveUrl: candidate,
+    source,
+    detectedUrl: candidate,
+    reachable: true,
+  };
+}
+
+export function buildAcpChildEnv(baseEnv = process.env, proxyResolution = null) {
+  const out = { ...(baseEnv || {}) };
+  if (proxyResolution?.mode === 'direct') {
+    delete out.HTTP_PROXY;
+    delete out.HTTPS_PROXY;
+    delete out.ALL_PROXY;
+    delete out.http_proxy;
+    delete out.https_proxy;
+    delete out.all_proxy;
+    return out;
+  }
+  const effectiveUrl = String(proxyResolution?.effectiveUrl || '').trim();
+  if (effectiveUrl) {
+    out.HTTP_PROXY = effectiveUrl;
+    out.HTTPS_PROXY = effectiveUrl;
+    out.http_proxy = effectiveUrl;
+    out.https_proxy = effectiveUrl;
+    const existingNoProxy = String(out.NO_PROXY || out.no_proxy || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const mergedNoProxy = Array.from(new Set([...existingNoProxy, '127.0.0.1', 'localhost', '::1', '*.local'])).join(',');
+    out.NO_PROXY = mergedNoProxy;
+    out.no_proxy = mergedNoProxy;
+  }
+  return out;
+}
 
 function isExistingFile(filePath) {
   try {
@@ -371,9 +564,27 @@ export function createAcpClient(clientOpts = {}) {
         throw new Error('ACP binary (agy) not found in PATH or standard Antigravity install paths');
       }
 
+      let spawnEnv = env;
+      if (!clientOpts.env) {
+        const proxyGetter =
+          typeof clientOpts.getProxyConfig === 'function'
+            ? clientOpts.getProxyConfig
+            : defaultProxyConfigGetter;
+        let rawProxyCfg = null;
+        if (proxyGetter) {
+          try {
+            rawProxyCfg = proxyGetter();
+          } catch {
+            rawProxyCfg = null;
+          }
+        }
+        const proxyResolution = await resolveEffectiveAcpProxy(rawProxyCfg, env);
+        spawnEnv = buildAcpChildEnv(env, proxyResolution);
+      }
+
       const spawnOpts = {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env,
+        env: spawnEnv,
         ...(process.platform === 'win32' && /\.(cmd|bat)$/i.test(file) ? { shell: true } : {}),
       };
       const proc = spawn(file, args, spawnOpts);

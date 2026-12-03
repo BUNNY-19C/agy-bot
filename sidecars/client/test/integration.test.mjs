@@ -900,13 +900,49 @@ test('Model switch auto-resets bound session, /reset clears thread, CC ingest up
     assert.equal(patchRes.body.sessionReset, true);
     assert.equal(patchRes.body.entity.agyConversationId, null);
 
-    // Chief must stay locked to ACP cloud engine
+    // Chief must stay locked to ACP cloud engine, and tone changes reset bound ACP session
+    srv.db.updateBot('chief', { agyConversationId: 'chief-session-1' });
+    const chiefToneRes = await apiJson(baseUrl, '/api/bots/chief', {
+      method: 'PATCH',
+      body: JSON.stringify({ tone: 'Handle is @example_user; read local DB first.' }),
+    });
+    assert.equal(chiefToneRes.status, 200);
+    assert.equal(chiefToneRes.body.sessionReset, true);
+    assert.equal(chiefToneRes.body.entity.agyConversationId, null);
+
     const chiefLockRes = await apiJson(baseUrl, '/api/bots/chief', {
       method: 'PATCH',
       body: JSON.stringify({ engine: 'local', model: 'qwen3-coder-next' }),
     });
     assert.equal(chiefLockRes.status, 400);
     assert.equal(srv.db.getEntity('chief').engine, 'acp');
+
+    // ACP upstream proxy settings API (auto / direct / custom + validation)
+    const getProxyRes = await apiJson(baseUrl, '/api/settings/acp-proxy');
+    assert.equal(getProxyRes.status, 200);
+    assert.equal(getProxyRes.body.mode, 'auto');
+
+    const badProxyRes = await apiJson(baseUrl, '/api/settings/acp-proxy', {
+      method: 'PATCH',
+      body: JSON.stringify({ mode: 'custom', customUrl: 'ftp://bad.local:21' }),
+    });
+    assert.equal(badProxyRes.status, 400);
+
+    const directProxyRes = await apiJson(baseUrl, '/api/settings/acp-proxy', {
+      method: 'PATCH',
+      body: JSON.stringify({ mode: 'direct' }),
+    });
+    assert.equal(directProxyRes.status, 200);
+    assert.equal(directProxyRes.body.mode, 'direct');
+    assert.equal(directProxyRes.body.effectiveUrl, '');
+
+    const customProxyRes = await apiJson(baseUrl, '/api/settings/acp-proxy', {
+      method: 'PATCH',
+      body: JSON.stringify({ mode: 'custom', customUrl: 'http://127.0.0.1:10808' }),
+    });
+    assert.equal(customProxyRes.status, 200);
+    assert.equal(customProxyRes.body.mode, 'custom');
+    assert.equal(customProxyRes.body.customUrl, 'http://127.0.0.1:10808');
 
     // 2. CC ingest to Chief adds summary & increments Chief unread
     const beforeChiefUnread = (await apiJson(baseUrl, '/api/bootstrap')).body.entities.find(

@@ -93,6 +93,14 @@
     acpModels: [],
     mockEngine: false,
     standaloneUrl: null,
+    acpProxy: {
+      mode: 'auto',
+      customUrl: '',
+      effectiveUrl: '',
+      source: 'none',
+      detectedUrl: '',
+      reachable: true,
+    },
     localSettings: {
       preset: 'omlx',
       baseUrl: 'http://127.0.0.1:8000',
@@ -2673,6 +2681,59 @@
     }
   }
 
+  function formatAcpProxyStatus(proxyCfg) {
+    const cfg = proxyCfg || {};
+    if (cfg.mode === 'direct') {
+      return { text: t('acpProxyStatusDirect'), ok: true };
+    }
+    if (cfg.effectiveUrl && cfg.reachable !== false) {
+      return {
+        text: t('acpProxyStatusActive', {
+          source: cfg.source || cfg.mode || 'auto',
+          url: cfg.effectiveUrl,
+        }),
+        ok: true,
+      };
+    }
+    if (cfg.detectedUrl && cfg.reachable === false) {
+      return {
+        text: t('acpProxyStatusUnreachable', { url: cfg.detectedUrl }),
+        ok: false,
+      };
+    }
+    return { text: t('acpProxyStatusNone'), ok: true };
+  }
+
+  function buildAcpProxySectionHtml() {
+    const cfg = state.acpProxy || {};
+    const mode = cfg.mode || 'auto';
+    const status = formatAcpProxyStatus(cfg);
+    return `
+      <div class="drawer-section" id="inspector-acp-proxy-section">
+        <div class="drawer-section-title">${escapeHtml(t('acpProxySection'))}</div>
+        <form id="acp-proxy-form" class="drawer-form">
+          <label class="drawer-field">
+            <span>${escapeHtml(t('acpProxyModeLabel'))}</span>
+            <select id="acp-proxy-mode" name="acpProxyMode">
+              <option value="auto" ${mode === 'auto' ? 'selected' : ''}>${escapeHtml(t('acpProxyAuto'))}</option>
+              <option value="direct" ${mode === 'direct' ? 'selected' : ''}>${escapeHtml(t('acpProxyDirect'))}</option>
+              <option value="custom" ${mode === 'custom' ? 'selected' : ''}>${escapeHtml(t('acpProxyCustom'))}</option>
+            </select>
+          </label>
+          <label class="drawer-field ${mode === 'custom' ? '' : 'hidden'}" id="acp-proxy-url-wrap">
+            <span>${escapeHtml(t('acpProxyUrlLabel'))}</span>
+            <input type="text" id="acp-proxy-url-input" value="${escapeHtml(cfg.customUrl || cfg.detectedUrl || 'http://127.0.0.1:10808')}" placeholder="http://127.0.0.1:10808" />
+          </label>
+          <div id="acp-proxy-status" class="local-endpoint-status ${status.ok ? 'ok' : ''}">${escapeHtml(status.text)}</div>
+          <div class="drawer-text">${escapeHtml(t('acpProxyHint'))}</div>
+          <div class="drawer-actions">
+            <button type="submit" id="acp-proxy-save-btn" class="btn-solid">${escapeHtml(t('acpProxySave'))}</button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
   function buildLocalEndpointSectionHtml(hidden = false) {
     const cfg = state.localSettings || {};
     const presets = Array.isArray(cfg.presets) && cfg.presets.length ? cfg.presets : DEFAULT_LOCAL_PRESETS;
@@ -2878,7 +2939,7 @@
           </form>
         </div>
 
-        ${isChief ? '' : buildLocalEndpointSectionHtml(engine !== 'local')}
+        ${isChief ? buildAcpProxySectionHtml() : buildLocalEndpointSectionHtml(engine !== 'local')}
 
         <div class="drawer-section">
           <div class="drawer-section-title">${escapeHtml(t('sessionSection'))}</div>
@@ -3047,6 +3108,62 @@
     const deleteGroupBtn = document.getElementById('inspector-delete-group-btn');
     if (deleteGroupBtn) {
       deleteGroupBtn.addEventListener('click', () => handleDeleteBot(entity.id));
+    }
+
+    // ACP Upstream Proxy Settings handler (Chief inspector)
+    const acpProxyForm = document.getElementById('acp-proxy-form');
+    if (acpProxyForm) {
+      const modeSelectEl = document.getElementById('acp-proxy-mode');
+      const urlWrapEl = document.getElementById('acp-proxy-url-wrap');
+      const urlInputEl = document.getElementById('acp-proxy-url-input');
+      const statusEl = document.getElementById('acp-proxy-status');
+      const saveProxyBtn = document.getElementById('acp-proxy-save-btn');
+
+      if (modeSelectEl && urlWrapEl) {
+        modeSelectEl.addEventListener('change', () => {
+          urlWrapEl.classList.toggle('hidden', modeSelectEl.value !== 'custom');
+        });
+      }
+
+      acpProxyForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (saveProxyBtn) {
+          saveProxyBtn.disabled = true;
+          saveProxyBtn.textContent = t('acpProxySaving');
+        }
+        try {
+          const mode = modeSelectEl ? modeSelectEl.value : 'auto';
+          const customUrl = urlInputEl ? urlInputEl.value.trim() : '';
+          const res = await apiFetch('/api/settings/acp-proxy', {
+            method: 'PATCH',
+            body: JSON.stringify({ mode, ...(mode === 'custom' ? { customUrl } : {}) }),
+          });
+          if (res) {
+            state.acpProxy = {
+              mode: res.mode || 'auto',
+              customUrl: res.customUrl || '',
+              effectiveUrl: res.effectiveUrl || '',
+              source: res.source || 'none',
+              detectedUrl: res.detectedUrl || '',
+              reachable: res.reachable !== false,
+            };
+          }
+          const status = formatAcpProxyStatus(state.acpProxy);
+          if (statusEl) {
+            statusEl.textContent = status.text;
+            statusEl.classList.toggle('ok', status.ok);
+          }
+          renderInspector();
+          showToast(t('acpProxySavedToast'));
+        } catch (err) {
+          showToast(t('acpProxySaveFailed', { msg: err.message }));
+        } finally {
+          if (saveProxyBtn) {
+            saveProxyBtn.disabled = false;
+            saveProxyBtn.textContent = t('acpProxySave');
+          }
+        }
+      });
     }
 
     // Local Endpoint Settings handler
@@ -3482,6 +3599,19 @@
       return;
     }
 
+    if (eventName === 'acp_proxy_updated') {
+      state.acpProxy = {
+        mode: payload.mode || 'auto',
+        customUrl: payload.customUrl || '',
+        effectiveUrl: payload.effectiveUrl || '',
+        source: payload.source || 'none',
+        detectedUrl: payload.detectedUrl || '',
+        reachable: payload.reachable !== false,
+      };
+      if (state.inspectorOpen && !state.inspectorDirty) renderInspector();
+      return;
+    }
+
     if (eventName === 'local_settings_updated') {
       state.localSettings = {
         preset: payload.preset || 'omlx',
@@ -3799,6 +3929,7 @@
       'permission_request',
       'permission_resolved',
       'local_settings_updated',
+      'acp_proxy_updated',
       'theme_updated',
       'run_status',
     ];
@@ -3870,6 +4001,17 @@
     state.standaloneUrl = data.standaloneUrl || null;
     if (data.uiTheme === 'light' || data.uiTheme === 'dark') {
       applyTheme(data.uiTheme);
+    }
+
+    if (data.acpProxy) {
+      state.acpProxy = {
+        mode: data.acpProxy.mode || 'auto',
+        customUrl: data.acpProxy.customUrl || '',
+        effectiveUrl: data.acpProxy.effectiveUrl || '',
+        source: data.acpProxy.source || 'none',
+        detectedUrl: data.acpProxy.detectedUrl || '',
+        reachable: data.acpProxy.reachable !== false,
+      };
     }
 
     if (data.localSettings) {

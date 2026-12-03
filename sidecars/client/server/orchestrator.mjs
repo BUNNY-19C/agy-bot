@@ -1013,7 +1013,7 @@ export function createOrchestrator({
         const res = await invokeLiveEngine({
           run,
           bot: chief,
-          systemPrompt: buildChiefSystemPrompt(db.listEntities(), lang),
+          systemPrompt: buildChiefSystemPrompt(db.listEntities(), lang, chief),
           history: db.getMessages('chief').slice(-8),
           userPrompt: synthesisPrompt,
           signal,

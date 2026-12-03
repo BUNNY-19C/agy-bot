@@ -20,7 +20,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createDatabase, normalizeEngineKind, resolveDataDir } from './server/db.mjs';
 import { writeBotPromptFile } from './server/prompts.mjs';
-import { isAcpAvailable, resolveAcpBinary, getAcpAvailableModels } from './server/engine-acp.mjs';
+import {
+  isAcpAvailable,
+  resolveAcpBinary,
+  getAcpAvailableModels,
+  closeAcpClient,
+  normalizeAcpProxyConfig,
+  resolveEffectiveAcpProxy,
+  setAcpProxyConfigGetter,
+  validateProxyUrl,
+} from './server/engine-acp.mjs';
 import {
   LOCAL_LLM_PRESETS,
   resolveLocalConfig,
@@ -379,6 +388,16 @@ export async function startServer(opts = {}) {
     return resolveLocalConfig(stored);
   }
 
+  function getAcpProxyConfig() {
+    try {
+      return normalizeAcpProxyConfig(db.getSetting('acp_proxy', null));
+    } catch {
+      return normalizeAcpProxyConfig(null);
+    }
+  }
+
+  setAcpProxyConfigGetter(() => getAcpProxyConfig());
+
   function serializeLocalSettings(cfg) {
     const hasApiKey = Boolean(cfg.apiKey);
     return {
@@ -558,6 +577,7 @@ export async function startServer(opts = {}) {
       if (method === 'GET' && pathname === '/api/health') {
         const cloudEngine = resolveCloudEngineKind();
         const localCfg = getLocalLlmConfig();
+        const acpProxy = await resolveEffectiveAcpProxy(getAcpProxyConfig());
         sendJson(res, 200, {
           ok: true,
           pid: process.pid,
@@ -565,6 +585,7 @@ export async function startServer(opts = {}) {
           cloudEngine,
           acpAvailable: isAcpAvailable(),
           acpBin: resolveAcpBinary() || null,
+          acpProxy,
           localWebSearchAvailable: isLocalWebSearchAvailable(),
           localSettings: serializeLocalSettings(localCfg),
           mockEngine,
@@ -663,6 +684,46 @@ export async function startServer(opts = {}) {
         }
       }
 
+      // GET /api/settings/acp-proxy & PATCH /api/settings/acp-proxy
+      if (pathname === '/api/settings/acp-proxy') {
+        if (method === 'GET') {
+          const payload = await resolveEffectiveAcpProxy(getAcpProxyConfig());
+          sendJson(res, 200, payload);
+          return;
+        }
+
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const current = getAcpProxyConfig();
+          const modeRaw =
+            body.mode !== undefined ? String(body.mode).trim().toLowerCase() : current.mode;
+          if (!['auto', 'direct', 'custom'].includes(modeRaw)) {
+            sendJson(res, 400, { error: "Proxy mode must be 'auto', 'direct', or 'custom'" });
+            return;
+          }
+          let nextCustomUrl = current.customUrl;
+          if (body.customUrl !== undefined || body.url !== undefined) {
+            const rawUrl = body.customUrl !== undefined ? body.customUrl : body.url;
+            try {
+              nextCustomUrl = validateProxyUrl(rawUrl, { allowEmpty: modeRaw !== 'custom' });
+            } catch (err) {
+              sendJson(res, 400, { error: err?.message || 'Invalid proxy URL' });
+              return;
+            }
+          } else if (modeRaw === 'custom' && !nextCustomUrl) {
+            sendJson(res, 400, { error: 'Proxy URL is required for custom mode' });
+            return;
+          }
+
+          db.setSetting('acp_proxy', { mode: modeRaw, customUrl: nextCustomUrl });
+          await closeAcpClient();
+          const payload = await resolveEffectiveAcpProxy(getAcpProxyConfig());
+          sseHub.broadcast('acp_proxy_updated', payload);
+          sendJson(res, 200, payload);
+          return;
+        }
+      }
+
       // POST /api/settings/lang
       if (method === 'POST' && pathname === '/api/settings/lang') {
         const body = await readJsonBody(req);
@@ -702,6 +763,7 @@ export async function startServer(opts = {}) {
         }
         const localCfg = getLocalLlmConfig();
         const localLlm = await listLocalModels({ config: localCfg });
+        const acpProxy = await resolveEffectiveAcpProxy(getAcpProxyConfig());
         const cloudEngine = resolveCloudEngineKind();
         sendJson(res, 200, {
           entities,
@@ -710,6 +772,7 @@ export async function startServer(opts = {}) {
           acpAvailable: isAcpAvailable(),
           acpBin: resolveAcpBinary() || null,
           acpModels: getAcpAvailableModels(),
+          acpProxy,
           localWebSearchAvailable: isLocalWebSearchAvailable(),
           localSettings: serializeLocalSettings(localCfg),
           localLlm,
@@ -1009,7 +1072,10 @@ export async function startServer(opts = {}) {
           const shouldResetSession = Boolean(
             existing.agyConversationId &&
               ((patch.model !== undefined && patch.model !== existing.model) ||
-                (patch.engine !== undefined && patch.engine !== existing.engine))
+                (patch.engine !== undefined && patch.engine !== existing.engine) ||
+                (patch.role !== undefined && patch.role !== existing.role) ||
+                (patch.tone !== undefined && patch.tone !== existing.tone) ||
+                (patch.sandbox !== undefined && Boolean(patch.sandbox) !== Boolean(existing.sandbox)))
           );
 
           let updated = db.updateBot(botId, patch) || db.getEntity(botId);
@@ -1326,6 +1392,7 @@ export async function startServer(opts = {}) {
     closed = true;
 
     await orchestrator.shutdown();
+    setAcpProxyConfigGetter(null);
 
     sseHub.closeAll();
     await Promise.all([closeHttpServer(server), closeHttpServer(secondaryServer)]);

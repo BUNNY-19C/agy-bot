@@ -22,7 +22,14 @@ import {
 } from '../server/prompts.mjs';
 import { createDatabase, normalizeEngineKind } from '../server/db.mjs';
 import { parseActionBlocks, parseCreateBotIntent } from '../server/orchestrator.mjs';
-import { createAcpClient, mapAcpModelId, resolveAcpBinary } from '../server/engine-acp.mjs';
+import {
+  buildAcpChildEnv,
+  createAcpClient,
+  mapAcpModelId,
+  normalizeAcpProxyConfig,
+  parseScutilProxyOutput,
+  resolveAcpBinary,
+} from '../server/engine-acp.mjs';
 import {
   isLocalWebSearchAvailable,
   normalizeLocalBaseUrl,
@@ -58,10 +65,19 @@ test('prompts.mjs seeds only Chief and renders bilingual prompts cleanly', async
         sandbox: 0,
       },
     ],
-    'zh'
+    'zh',
+    { id: 'chief', kind: 'chief', tone: '优先读取本地数据库' }
   );
   assert.match(chiefWithBotsZh, /botId="coder"/);
   assert.match(chiefWithBotsZh, /可执行工程任务/);
+  assert.match(chiefWithBotsZh, /优先读取本地数据库/);
+
+  const chiefWithToneEn = buildChiefSystemPrompt(
+    [{ id: 'chief', kind: 'chief', tone: 'Always cite exact line numbers.' }],
+    'en'
+  );
+  assert.match(chiefWithToneEn, /Custom guidelines & tone:/);
+  assert.match(chiefWithToneEn, /Always cite exact line numbers\./);
 
   const sandboxedSpec = buildSpecialistSystemPrompt(
     { name: 'Auditor', role: 'Security', sandbox: true, skills: ['search'] },
@@ -291,6 +307,60 @@ test('engine-acp.mjs resolves binary across platforms and maps model aliases', a
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('engine-acp.mjs parses macOS scutil proxy output, normalizes proxy config, and builds child env safely', () => {
+  const scutilHttps = `
+    <dictionary> {
+      HTTPEnable : 1
+      HTTPPort : 10809
+      HTTPProxy : 127.0.0.1
+      HTTPSEnable : 1
+      HTTPSPort : 10808
+      HTTPSProxy : 127.0.0.1
+      SOCKSEnable : 1
+      SOCKSPort : 10808
+      SOCKSProxy : 127.0.0.1
+    }
+  `;
+  assert.equal(parseScutilProxyOutput(scutilHttps), 'http://127.0.0.1:10808');
+
+  const scutilSocksOnly = `
+    <dictionary> {
+      HTTPEnable : 0
+      HTTPSEnable : 0
+      SOCKSEnable : 1
+      SOCKSPort : 7891
+      SOCKSProxy : 127.0.0.1
+    }
+  `;
+  assert.equal(parseScutilProxyOutput(scutilSocksOnly), 'socks5://127.0.0.1:7891');
+  assert.equal(parseScutilProxyOutput('HTTPEnable : 0\nHTTPSEnable : 0\n'), '');
+
+  assert.deepEqual(normalizeAcpProxyConfig({ mode: 'INVALID', customUrl: 'ftp://bad' }), {
+    mode: 'auto',
+    customUrl: '',
+  });
+  assert.deepEqual(normalizeAcpProxyConfig({ mode: 'custom', customUrl: '127.0.0.1:7890/' }), {
+    mode: 'custom',
+    customUrl: 'http://127.0.0.1:7890',
+  });
+
+  const activeEnv = buildAcpChildEnv(
+    { PATH: '/usr/bin', NO_PROXY: 'internal.corp' },
+    { mode: 'auto', effectiveUrl: 'http://127.0.0.1:10808' }
+  );
+  assert.equal(activeEnv.HTTPS_PROXY, 'http://127.0.0.1:10808');
+  assert.equal(activeEnv.HTTP_PROXY, 'http://127.0.0.1:10808');
+  assert.match(activeEnv.NO_PROXY, /internal\.corp/);
+  assert.match(activeEnv.NO_PROXY, /127\.0\.0\.1/);
+
+  const directEnv = buildAcpChildEnv(
+    { PATH: '/usr/bin', HTTPS_PROXY: 'http://127.0.0.1:10808', http_proxy: 'http://127.0.0.1:10808' },
+    { mode: 'direct', effectiveUrl: '' }
+  );
+  assert.equal(directEnv.HTTPS_PROXY, undefined);
+  assert.equal(directEnv.http_proxy, undefined);
 });
 
 test('engine-acp.mjs idle watchdog resets on activity & permissions while enforcing stall & maxTurnMs caps', async () => {

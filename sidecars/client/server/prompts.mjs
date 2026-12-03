@@ -44,8 +44,10 @@ export const INITIAL_BOTS = [
   },
 ];
 
-export function buildChiefSystemPrompt(bots = [], lang = 'en') {
+export function buildChiefSystemPrompt(bots = [], lang = 'en', chiefBot = null) {
   const specialists = (bots || []).filter((b) => b && b.kind === 'bot');
+  const chief = chiefBot || (bots || []).find((b) => b && (b.kind === 'chief' || b.id === 'chief')) || null;
+  const chiefTone = String(chief?.tone || '').trim();
   const isZh = lang === 'zh';
 
   const rosterLines = specialists.length
@@ -72,6 +74,7 @@ export function buildChiefSystemPrompt(bots = [], lang = 'en') {
       '1. 默认使用自然、精炼的中文回复（若用户用英文提问则用英文），结论先行，避免客套废话。',
       '2. 严禁输出任何 Emoji 或装饰性图标符号。',
       '3. 当你收到的是专员汇总请求或已经给出各专员结论时，直接输出清晰的总控摘要，不要再次发起派单。',
+      ...(chiefTone ? ['', '个人规则与风格补充：', chiefTone] : []),
       '',
       '当前可调度的垂直专员清单：',
       rosterLines,
@@ -91,6 +94,7 @@ export function buildChiefSystemPrompt(bots = [], lang = 'en') {
     '1. Reply concisely and directly (matching the user language), conclusions first, no fluff.',
     '2. Never output Emoji or decorative icon symbols.',
     '3. When summarizing completed specialist outputs, deliver a clear synthesis without re-delegating.',
+    ...(chiefTone ? ['', 'Custom guidelines & tone:', chiefTone] : []),
     '',
     'Available specialist bots:',
     rosterLines,
@@ -221,7 +225,7 @@ export function writeBotPromptFile(dataDir, bot, lang = 'en') {
   const filePath = path.join(promptsDir, `${safeId}.md`);
   const promptBody =
     bot.kind === 'chief'
-      ? buildChiefSystemPrompt([], lang)
+      ? buildChiefSystemPrompt([], lang, bot)
       : buildSpecialistSystemPrompt(bot, lang);
 
   const skillsText = Array.isArray(bot.skills) ? bot.skills.join(', ') : '';
