@@ -6,9 +6,9 @@
 
 纯原生 Node.js ESM（内置 `node:sqlite` WAL 持久化），**零第三方 npm 依赖**，通过 Antigravity 原生 Aux Pane Sidecar（`sidecars/client/sidecar.json`）挂载运行。
 
-![Agy Bot 浅色模式实拍：多 Bot 群聊、自定义头像与本地生图工作流](./docs/images/ui-showcase-zh.png)
+![Agy Bot macOS 独立 PWA 浅色模式：首席（CEO）派活模式与专员实时工具调用追踪](./docs/images/agy-bot-pwa-light.png)
 
-> *实机浅色模式（Light Mode）效果图：7 人「团队群」调用本机 `gen-image` 技能连跑 26 次工具、ACP 缓存命中率 85%，并自动将新生成的头像写入侧边栏与群组拼贴头像。默认初次安装仅包含 **首席执行官（CEO）** 一个角色，专员、头像与群聊均按需创建。*
+> *macOS 独立 PWA 浅色模式（Light Mode）实拍：**首席（CEO）派活模式**运行中——首席自动将排查任务派发给「技术官」并行执行 44 步工具调用并实时回传进度，完成后汇总结论。默认初次安装仅包含 **首席执行官（CEO）** 一个角色，专员、头像与群聊均按需创建。*
 
 ## 核心特性
 
@@ -18,7 +18,8 @@
 - **Light / Dark 亮暗切换 + 自定义 Bot 头像**：顶部栏支持日/月切换 Telegram 浅色与深色模式，可在任意 Bot 与群组的「档案/路由」上传自定义头像或配色。
 - **真文件与剪贴板截图附件**：支持点击回形针上传文件/图片或在输入框直接 `Cmd/Ctrl+V` 粘贴截图；ACP 专员直接用 `read_file` 看图读文件，本地模型自动内联文本/代码片段。
 - **隐私对话纯本地跑**：任意专员均可一键切换至本机 OpenAI 兼容服务端点（`oMLX`、`LM Studio`、`Ollama`），闲聊与敏感信息数据不出本机。
-- **极简开箱 & 自由拉群协作**：初次安装默认只有 **首席执行官（CEO）** 一个角色。可直接在对话里让首席创建专员，或点击 `+` 手动建专员与多人协同群聊（支持 `@专员名称` 精准接力发言）。
+- **极简开箱、CEO 派活协同 & 自由拉群**：初次安装默认只有 **首席执行官（CEO）** 一个角色。支持 **首席（CEO）派活模式**——直接向首席提需求即可自动分派给对应专员执行并汇总结论，也可随时让首席新建专员或通过 `+` 手动建群（支持 `@专员名称` 精准接力发言）。
+- **桌面与手机端 PWA + 内置 ACP 上游代理设置**：配合 Tailscale Serve 一键在 Mac 与 iPhone 安装为独立 PWA 应用；首席配置抽屉内置 `自动检测 / 直连 / 自定义` **ACP 上游代理**开关，代理网络环境下开箱即用。
 - **交互式权限审批 & 图片大图预览**：直接在对话流内确认或拒绝 ACP 工具调用权限；生成的本地图片支持点击缩略图并全屏 Lightbox 放大查看。
 - **中英双语即时切换**：顶部栏支持 `EN / 中文` 一键切换，词条结构模块化存放在 [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js)，欢迎社区补充日语、葡语等更多语言。
 
@@ -28,10 +29,16 @@
 
 > *右侧 Bot 档案与路由面板：可为专员配置官方 Antigravity ACP 模型（如 `Gemini 4 Neon (XHigh)`）、自定义头像与人设规则，并直观查看与一键重置常驻复用的 **ACP Session Binding** 会话 ID。*
 
-<details>
-<summary>深色模式（Dark Mode）预览</summary>
+### 深色模式与 CEO 派活实拍（macOS PWA）
 
-![Agy Bot 深色模式界面](./docs/images/ui-en.png)
+![Agy Bot macOS 独立 PWA 深色模式：首席（CEO）派活模式与实时工具调用追踪](./docs/images/agy-bot-pwa-dark.png)
+
+> *macOS 独立 PWA 深色模式（Dark Mode）实拍，展现 **首席（CEO）派活模式** 与专员多工具调用实时进度卡片。*
+
+<details>
+<summary>多 Bot 群聊与本地生图工作流实拍</summary>
+
+![Agy Bot 浅色模式实拍：多 Bot 群聊、自定义头像与本地生图工作流](./docs/images/ui-showcase-zh.png)
 
 </details>
 
@@ -120,11 +127,17 @@ agy plugin validate ~/.gemini/config/plugins/agy-bot --strict
 3. 点击 **保存并测试连通** 自动探测已加载的本地对话模型。
 4. 随后可为任意专员单独切换引擎（官方 ACP 云端 vs 本机 OpenAI 兼容端点）。
 
-也支持环境变量覆盖：`LOCAL_LLM_URL`、`LOCAL_LLM_API_KEY`、`AGY_BOT_ACP_BIN`、`AGY_BOT_STANDALONE_PORT`、`AGY_BOT_ALLOWED_HOSTS`。
+也支持环境变量覆盖：`LOCAL_LLM_URL`、`LOCAL_LLM_API_KEY`、`AGY_BOT_ACP_BIN`、`AGY_BOT_STANDALONE_PORT`、`AGY_BOT_ALLOWED_HOSTS`、`AGY_BOT_UPSTREAM_PROXY`。
 
 ## 进阶：局域网 & 外出从 iPhone / 笔记本访问（Tailscale + PWA）
 
 实测 Antigravity 自带 Remote Control 暂不支持加载第三方 Aux Pane 插件。若你在家里台式机/Mac Studio 长开 Antigravity，想在**同局域网的笔记本**或**外出时的 iPhone / 笔记本**上用**同一个私有 HTTPS 地址**流畅操作（支持独立 PWA 应用窗口、剪贴板粘贴截图，且绝不监听 `0.0.0.0`）：
+
+| iPhone PWA — 侧边栏与专员列表 | iPhone PWA — CEO 派活回传与结论汇总 |
+| :---: | :---: |
+| <img src="./docs/images/agy-bot-iphone1.png" width="300" alt="Agy Bot iPhone PWA 侧边栏与多专员列表" /> | <img src="./docs/images/agy-bot-iphone2.png" width="300" alt="Agy Bot iPhone PWA 首席派活回传与结论汇总" /> |
+
+> *iPhone 独立 PWA 真实使用截图（经由 Tailscale Serve HTTPS 访问）：无地址栏全屏适配、刘海与底部安全区留白、移动端抽屉以及 `Chief -> 技术官 -> 结论汇总` 完整派活闭环。*
 
 1. **在宿主 Mac 上开启独立 `8790` HTTPS 反代**（显式指定 `--https=8790` 可避免覆盖 443 端口上已有的其他服务）：
    ```bash

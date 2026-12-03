@@ -6,9 +6,9 @@ A Telegram-style multi-agent IM workbench inside **Antigravity**, powered by **O
 
 Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL persistence) and native Antigravity Aux Pane Sidecar integration (`sidecars/client/sidecar.json`).
 
-![Agy Bot Light Mode Showcase — Multi-Agent Group Chat, Custom Avatars & Local Tool Workflow](./docs/images/ui-showcase-en.png)
+![Agy Bot macOS PWA Light Mode — Chief (CEO) Delegation Mode & Live Specialist Tool Tracking](./docs/images/agy-bot-pwa-light.png)
 
-> *Live Light Mode showcase: a 7-member team group with custom studio portraits generated via a local `gen-image` skill (85% ACP KV cache hit across 26 tool calls). Fresh installations start cleanly with only **Chief (CEO)** — specialists, avatars, and groups are created on demand.*
+> *Live macOS standalone PWA Light Mode showcase: **Chief (CEO) Delegation Mode** in action — Chief dispatches an investigation to a specialist, tracks live tool calls across 44 steps, and synthesizes the final report. Fresh installations start cleanly with only **Chief (CEO)** while specialists, avatars, and groups are created on demand.*
 
 ## Why Agy Bot
 
@@ -18,7 +18,8 @@ Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL p
 - **Light & Dark Theme + Custom Bot Avatars**: Toggle Telegram Day/Night themes in the header and upload custom avatars (or accent colors) per bot and group.
 - **File & Image Attachments**: Attach files or images via the paperclip button or paste screenshots directly from clipboard; ACP bots inspect local paths via `read_file`, while local models receive inlined text/code excerpts.
 - **Privacy-First Local LLM Support**: Route specialist bots (such as casual chat or sensitive local tasks) to your local OpenAI-compatible server (`oMLX`, `LM Studio`, `Ollama`) so private prompts never leave your machine.
-- **Clean CEO-First Onboarding & Group Chats**: Starts with a single **Chief (CEO)** orchestrator. Ask Chief directly in chat to spin up new specialists, create bots/groups via `+`, or mention specific members (`@BotName`) inside multi-bot group channels.
+- **Clean CEO-First Onboarding, Delegation & Group Chats**: Starts with a single **Chief (CEO)** orchestrator. In **Chief Delegation Mode**, ask Chief directly to spin up specialists or delegate multi-step tasks with real-time execution tracking and synthesized reports, or create bots/groups via `+` and mention members (`@BotName`) inside group channels.
+- **Mobile & Desktop PWA + Configurable ACP Proxy**: Install as a standalone PWA on macOS and iPhone over Tailscale Serve HTTPS, and switch built-in `Auto / Direct / Custom` **ACP Upstream Proxy** settings right inside Chief's drawer when running behind local proxies.
 - **Interactive Tool Approval & Image Preview**: Approve or reject ACP tool calls inline in the chat pane, and preview generated local images full-screen via `/api/media` Lightbox.
 - **Bilingual UI (EN / 中文) & Extensible i18n**: Switch live between English and Chinese in the header (`EN / 中文`), with modular locale dictionaries in [`sidecars/client/web/i18n.js`](./sidecars/client/web/i18n.js).
 
@@ -28,10 +29,16 @@ Zero external npm dependencies. Built with pure Node.js ESM (`node:sqlite` WAL p
 
 > *Per-bot profile drawer showing Official Antigravity ACP (`Gemini 4 Neon (XHigh)`), custom avatar & persona controls, and persistent **ACP Session Binding** (warm resident context reuse with one-click session reset).*
 
-<details>
-<summary>Dark Mode Preview (English UI)</summary>
+### Dark Mode & Chief Delegation (macOS PWA)
 
-![Agy Bot Dark Mode English UI](./docs/images/ui-en.png)
+![Agy Bot macOS PWA Dark Mode — Chief Delegation Mode & Live Specialist Execution](./docs/images/agy-bot-pwa-dark.png)
+
+> *macOS standalone PWA Dark Mode displaying **Chief (CEO) Delegation Mode** with live multi-tool specialist execution tracking.*
+
+<details>
+<summary>Multi-Bot Group Chat & Local Image Generation Showcase</summary>
+
+![Agy Bot Light Mode Showcase — Multi-Agent Group Chat, Custom Avatars & Local Tool Workflow](./docs/images/ui-showcase-en.png)
 
 </details>
 
@@ -120,11 +127,17 @@ Plugin code (`~/.gemini/config/plugins/agy-bot/`) and user data (`~/.gemini/anti
 3. Click **Save & Test Connection** to discover loaded chat models live.
 4. Switch any specialist bot's engine between **Official Antigravity ACP (Cloud)** and **Local OpenAI-Compatible API**.
 
-You can also override defaults via environment variables (`LOCAL_LLM_URL`, `LOCAL_LLM_API_KEY`, `AGY_BOT_ACP_BIN`, `AGY_BOT_STANDALONE_PORT`, `AGY_BOT_ALLOWED_HOSTS`).
+You can also override defaults via environment variables (`LOCAL_LLM_URL`, `LOCAL_LLM_API_KEY`, `AGY_BOT_ACP_BIN`, `AGY_BOT_STANDALONE_PORT`, `AGY_BOT_ALLOWED_HOSTS`, `AGY_BOT_UPSTREAM_PROXY`).
 
 ## Remote & LAN PWA Access (iPhone & Laptop via Tailscale)
 
 Antigravity's built-in Remote Control does not load third-party Aux Pane plugins. To use the host machine's Agy Bot cleanly from another laptop on your LAN or from your iPhone/laptop while away — using **one private HTTPS URL**, full PWA support, and zero `0.0.0.0` exposure:
+
+| iPhone PWA — Team Roster & Mobile Drawer | iPhone PWA — Chief Delegation & Synthesis |
+| :---: | :---: |
+| <img src="./docs/images/agy-bot-iphone1.png" width="300" alt="Agy Bot iPhone PWA — Mobile Sidebar & Team Roster" /> | <img src="./docs/images/agy-bot-iphone2.png" width="300" alt="Agy Bot iPhone PWA — Chief Delegation & Synthesized Report" /> |
+
+> *Real-world iPhone standalone PWA usage over Tailscale Serve HTTPS: edge-to-edge full screen with safe-area inset support, mobile sidebar drawer, and a completed `Chief -> Specialist -> Synthesis` report.*
 
 1. **Enable Tailscale Serve on port `8790`** on the host machine running Antigravity (using `--https=8790` avoids overwriting anything already served on port `443`):
    ```bash
