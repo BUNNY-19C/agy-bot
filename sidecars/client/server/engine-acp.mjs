@@ -631,7 +631,7 @@ export function createAcpClient(clientOpts = {}) {
           },
           clientInfo: {
             name: 'agy-bot-acp',
-            version: '0.2.1',
+            version: '0.2.2',
           },
         },
         20000
