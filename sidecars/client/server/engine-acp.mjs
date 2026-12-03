@@ -837,6 +837,7 @@ export function createAcpClient(clientOpts = {}) {
 
   async function runTurn({
     bot,
+    sessionKey,
     systemPrompt = '',
     history = [],
     userPrompt,
@@ -870,7 +871,7 @@ export function createAcpClient(clientOpts = {}) {
     const effectiveCancelDrainMs =
       rawDrainMs !== undefined ? Math.max(1, Number(rawDrainMs) || 10000) : 10000;
 
-    const queueKey = bot?.id || bot?.agyConversationId || 'default';
+    const queueKey = sessionKey ?? (bot?.id || bot?.agyConversationId || 'default');
     return enqueueForSession(queueKey, async () => {
       if (signal?.aborted) {
         throw signal.reason || makeAbortError();

@@ -94,7 +94,8 @@ test('v2 bootstrap skips probes and message pages are bounded, ordered and stabl
   }
   const boot = (await requestJson(server, '/api/v2/bootstrap')).body;
   assert.deepEqual(Object.keys(boot).sort(), [
-    'acpAvailable', 'acpModels', 'activeRuns', 'entities', 'latestEventId', 'pendingPermissions', 'uiLang', 'uiTheme',
+    'acpAvailable', 'acpModels', 'activeRuns', 'conversations', 'entities', 'latestEventId', 'notifications',
+    'pendingPermissions', 'uiLang', 'uiTheme',
   ]);
   assert.equal(probes, 0);
   assert.equal(boot.entities[0].id, 'chief');

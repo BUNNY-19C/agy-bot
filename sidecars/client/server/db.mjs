@@ -13,6 +13,7 @@ const CUSTOM_BOT_PALETTES = [
   ['#A78BFA', '#2E1F4F', '#1B1130'],
   ['#2DD4BF', '#153A39', '#0B2222'],
 ];
+const CLIENT_MESSAGE_TTL_MS = 10 * 60_000;
 
 export function resolveDataDir() {
   return (
@@ -111,6 +112,25 @@ function rowToEntity(row) {
   };
 }
 
+function rowToConversation(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    entityId: row.entity_id,
+    title: row.title,
+    titleSource: row.title_source,
+    pinned: Boolean(row.pinned),
+    unread: row.unread,
+    lastTime: row.last_time,
+    lastPreview: row.last_preview,
+    lastActivityAt: row.last_activity_at,
+    revision: row.revision,
+    isDefault: Boolean(row.is_default),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function rowToMessage(row) {
   if (!row) return null;
   return {
@@ -145,6 +165,32 @@ export function createDatabase(dataDir = resolveDataDir()) {
   fs.mkdirSync(dataDir, { recursive: true });
   const dbPath = path.join(dataDir, 'agy-bot.db');
   const db = new DatabaseSync(dbPath);
+  db.function('casefold', { deterministic: true }, (value) => String(value).toLowerCase());
+
+  let commitEffects = null;
+  function transaction(operation) {
+    if (commitEffects) return operation();
+    db.exec('BEGIN IMMEDIATE');
+    const effects = [];
+    commitEffects = effects;
+    let result;
+    try {
+      result = operation();
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    } finally {
+      commitEffects = null;
+    }
+    for (const effect of effects) effect();
+    return result;
+  }
+
+  function afterCommit(effect) {
+    if (commitEffects) commitEffects.push(effect);
+    else effect();
+  }
 
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -275,8 +321,6 @@ export function createDatabase(dataDir = resolveDataDir()) {
   `);
   const stmtDeleteBot = db.prepare('DELETE FROM bots WHERE id = ?');
   const stmtDeleteThreadMessages = db.prepare('DELETE FROM messages WHERE thread_id = ?');
-  const stmtMarkRead = db.prepare('UPDATE bots SET unread = 0 WHERE id = ?');
-  const stmtResetConversation = db.prepare('UPDATE bots SET agy_conversation_id = NULL WHERE id = ?');
 
   const stmtInsertMessage = db.prepare(`
     INSERT INTO messages (id, thread_id, role, sender_id, type, text, meta_json, time, created_at)
@@ -291,12 +335,12 @@ export function createDatabase(dataDir = resolveDataDir()) {
     WHERE thread_id = ? AND rowid < (SELECT rowid FROM messages WHERE id = ? AND thread_id = ?)
     ORDER BY rowid DESC LIMIT ?
   `);
-  const stmtUpdateThreadPreview = db.prepare(
-    'UPDATE bots SET last_time = ?, last_preview = ? WHERE id = ?'
-  );
-  const stmtIncrementUnread = db.prepare(
-    'UPDATE bots SET unread = unread + 1 WHERE id = ?'
-  );
+  // Accepted user messages can sit ahead of replies while a conversation is queued.
+  const stmtTurnHistory = db.prepare(`
+    SELECT * FROM messages WHERE thread_id = ? AND
+      (role != 'user' OR rowid < (SELECT rowid + ? FROM messages WHERE id = ?))
+    ORDER BY rowid DESC LIMIT ?
+  `);
 
   const stmtInsertDispatchRun = db.prepare(`
     INSERT INTO dispatch_runs (id, thread_id, bot_id, status, summary, tasks_json, error, created_at, updated_at)
@@ -332,8 +376,7 @@ export function createDatabase(dataDir = resolveDataDir()) {
     const baseTime = Date.now() - 60_000;
     let msgOffset = 0;
 
-    db.exec('BEGIN');
-    try {
+    transaction(() => {
       INITIAL_BOTS.forEach((bot, idx) => {
         const createdAt = new Date(baseTime + idx * 1000).toISOString();
         stmtInsertBot.run(
@@ -381,11 +424,7 @@ export function createDatabase(dataDir = resolveDataDir()) {
           );
         });
       });
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    });
 
     for (const bot of INITIAL_BOTS) {
       if (bot.kind !== 'group') {
@@ -398,7 +437,46 @@ export function createDatabase(dataDir = resolveDataDir()) {
     }
   }
 
-  seedIfEmpty();
+  transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        entity_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+        title TEXT NOT NULL DEFAULT '',
+        title_source TEXT NOT NULL DEFAULT 'default',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        unread INTEGER NOT NULL DEFAULT 0,
+        last_time TEXT NOT NULL DEFAULT '',
+        last_preview TEXT NOT NULL DEFAULT '',
+        last_activity_at TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_conversations_entity_activity
+        ON conversations (entity_id, pinned DESC, last_activity_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conversations_activity
+        ON conversations (pinned DESC, last_activity_at DESC);
+
+      CREATE TABLE IF NOT EXISTS conversation_acp_sessions (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+        agy_conversation_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, bot_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS client_message_dedup (
+        dedup_key TEXT PRIMARY KEY,
+        status_code INTEGER NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    seedIfEmpty();
+    for (const entity of listEntities()) ensureDefaultConversation(entity);
+  });
 
   function getSetting(key, fallback = null) {
     if (!key) return fallback;
@@ -421,6 +499,174 @@ export function createDatabase(dataDir = resolveDataDir()) {
   function getEntity(id) {
     if (!id) return null;
     return rowToEntity(stmtGetEntity.get(String(id)));
+  }
+
+  function getConversation(id) {
+    if (!id) return null;
+    return rowToConversation(db.prepare('SELECT * FROM conversations WHERE id = ?').get(String(id)));
+  }
+
+  function ensureDefaultConversation(entity, replacementRevision) {
+    const existing = getConversation(entity.id);
+    if (existing) {
+      if (existing.entityId !== entity.id) throw new Error('Conversation ID already in use');
+      return existing;
+    }
+    const now = new Date().toISOString();
+    const isReplacement = replacementRevision !== undefined;
+    const createdAt = isReplacement ? now : entity.createdAt;
+    const activity = db.prepare('SELECT MAX(created_at) AS latest FROM messages WHERE thread_id = ?')
+      .get(entity.id).latest || createdAt;
+    db.prepare(`
+      INSERT INTO conversations (
+        id, entity_id, title, pinned, unread, last_time, last_preview,
+        last_activity_at, revision, is_default, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+    `).run(entity.id, entity.id, entity.name, toIntBool(entity.pinned), isReplacement ? 0 : entity.unread,
+      isReplacement ? '' : entity.lastTime, isReplacement ? '' : entity.lastPreview,
+      activity, replacementRevision ?? 1, createdAt, activity);
+    if (!isReplacement && entity.kind !== 'group' && entity.agyConversationId) {
+      setConversationAcpSession(entity.id, entity.id, entity.agyConversationId);
+    }
+    return getConversation(entity.id);
+  }
+
+  function listConversations({ entityId = null, q = '', limit = 50 } = {}) {
+    const search = String(q ?? '').trim().toLowerCase();
+    const count = Math.max(1, Math.min(200, Math.trunc(Number(limit)) || 50));
+    return db.prepare(`
+      SELECT * FROM conversations
+      WHERE (? IS NULL OR entity_id = ?)
+        AND (? = '' OR instr(casefold(title), ?) > 0 OR instr(casefold(last_preview), ?) > 0)
+      ORDER BY pinned DESC, last_activity_at DESC, rowid DESC LIMIT ?
+    `).all(entityId, entityId, search, search, search, count).map(rowToConversation);
+  }
+
+  function getEntityConversationIds(entityId) {
+    return db.prepare('SELECT id FROM conversations WHERE entity_id = ?').all(entityId).map(({ id }) => id);
+  }
+
+  function createConversation({ entityId, title, isDefault = false }) {
+    const entity = getEntity(entityId);
+    if (!entity) return null;
+    if (isDefault) return ensureDefaultConversation(entity);
+    const id = `conv_${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    const cleanTitle = String(title ?? '').trim();
+    const placeholder = getSetting('ui_lang') === 'zh' ? '新对话' : 'New Chat';
+    db.prepare(`
+      INSERT INTO conversations (id, entity_id, title, title_source, last_activity_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, entity.id, cleanTitle || placeholder, cleanTitle ? 'user' : 'default', now, now, now);
+    return getConversation(id);
+  }
+
+  function syncDefaultConversation(id) {
+    db.prepare(`
+      UPDATE bots SET (pinned, unread, last_time, last_preview) =
+        (SELECT pinned, unread, last_time, last_preview FROM conversations WHERE id = ?)
+      WHERE id = ? AND EXISTS (SELECT 1 FROM conversations WHERE id = ? AND is_default = 1)
+    `).run(id, id, id);
+  }
+
+  function updateConversation(id, { title, titleSource, pinned } = {}) {
+    if (title === undefined && titleSource === undefined && pinned === undefined) return getConversation(id);
+    return transaction(() => {
+      db.prepare(`
+        UPDATE conversations SET title = COALESCE(?, title), title_source = COALESCE(?, title_source),
+          pinned = COALESCE(?, pinned), updated_at = ? WHERE id = ?
+      `).run(title ?? null, titleSource ?? null, pinned === undefined ? null : toIntBool(pinned),
+        new Date().toISOString(), id);
+      if (pinned !== undefined) syncDefaultConversation(id);
+      return getConversation(id);
+    });
+  }
+
+  function bumpConversationRevision(id) {
+    return db.prepare(`
+      UPDATE conversations SET revision = revision + 1, updated_at = ? WHERE id = ? RETURNING revision
+    `).get(new Date().toISOString(), id)?.revision ?? null;
+  }
+
+  function getConversationAcpSession(conversationId, botId) {
+    return db.prepare(`
+      SELECT agy_conversation_id FROM conversation_acp_sessions WHERE conversation_id = ? AND bot_id = ?
+    `).get(conversationId, botId)?.agy_conversation_id ?? null;
+  }
+
+  function setConversationAcpSession(conversationId, botId, agySessionId, expectedRevision = null) {
+    return transaction(() => {
+      const result = db.prepare(`
+        INSERT INTO conversation_acp_sessions (conversation_id, bot_id, agy_conversation_id, updated_at)
+        SELECT c.id, b.id, ?, ? FROM conversations c, bots b
+        WHERE c.id = ? AND b.id = ? AND (? IS NULL OR c.revision = ?)
+        ON CONFLICT(conversation_id, bot_id) DO UPDATE SET
+          agy_conversation_id = excluded.agy_conversation_id, updated_at = excluded.updated_at
+      `).run(agySessionId, new Date().toISOString(), conversationId, botId, expectedRevision, expectedRevision);
+      if (result.changes && conversationId === botId) {
+        db.prepare('UPDATE bots SET agy_conversation_id = ? WHERE id = ?').run(agySessionId, botId);
+      }
+      return Boolean(result.changes);
+    });
+  }
+
+  function clearConversationAcpSessions(conversationId, botId = null) {
+    transaction(() => {
+      db.prepare(`
+        DELETE FROM conversation_acp_sessions WHERE conversation_id = ? AND (? IS NULL OR bot_id = ?)
+      `).run(conversationId, botId, botId);
+      if (botId === null || botId === conversationId) {
+        db.prepare('UPDATE bots SET agy_conversation_id = NULL WHERE id = ?').run(conversationId);
+      }
+    });
+  }
+
+  function clearBotAcpSessions(botId) {
+    return transaction(() => {
+      const result = db.prepare('DELETE FROM conversation_acp_sessions WHERE bot_id = ?').run(botId);
+      db.prepare('UPDATE bots SET agy_conversation_id = NULL WHERE id = ?').run(botId);
+      return Boolean(result.changes);
+    });
+  }
+
+  function deleteConversation(id) {
+    return transaction(() => {
+      const existing = getConversation(id);
+      if (!existing) return null;
+      const revision = bumpConversationRevision(id);
+      clearConversationAcpSessions(id);
+      stmtDeleteThreadMessages.run(id);
+      db.prepare('DELETE FROM dispatch_runs WHERE thread_id = ?').run(id);
+      db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+      let replacementConversation = null;
+      if (!getConversation(existing.entityId)) {
+        // Keep the canonical entity-ID thread address usable by V1 clients.
+        replacementConversation = ensureDefaultConversation(getEntity(existing.entityId), revision);
+        syncDefaultConversation(replacementConversation.id);
+      }
+      return { deletedId: id, replacementConversation };
+    });
+  }
+
+  function getClientMessageDedup(key, now = Date.now()) {
+    const row = db.prepare(`
+      SELECT status_code, response_json FROM client_message_dedup WHERE dedup_key = ? AND created_at > ?
+    `).get(key, now - CLIENT_MESSAGE_TTL_MS);
+    return row ? { status: row.status_code, result: JSON.parse(row.response_json) } : null;
+  }
+
+  function acceptClientMessage(key, accept) {
+    return transaction(() => {
+      const now = Date.now();
+      db.prepare('DELETE FROM client_message_dedup WHERE created_at <= ?').run(now - CLIENT_MESSAGE_TTL_MS);
+      const cached = getClientMessageDedup(key, now);
+      if (cached) return cached;
+      const entry = accept();
+      db.prepare(`
+        INSERT INTO client_message_dedup (dedup_key, status_code, response_json, created_at) VALUES (?, ?, ?, ?)
+      `).run(key, entry.status, JSON.stringify(entry.result), now);
+      return entry;
+    });
   }
 
   function sanitizeGroupMembers(memberIds = []) {
@@ -478,47 +724,51 @@ export function createDatabase(dataDir = resolveDataDir()) {
     const createdAt = input.createdAt || new Date().toISOString();
     const time = input.lastTime || nowHHMM();
 
-    stmtInsertBot.run(
-      id,
-      kind,
-      cleanName,
-      short,
-      role,
-      subtitle,
-      input.color || palette[0],
-      input.bg1 || palette[1],
-      input.bg2 || palette[2],
-      String(input.avatarUrl || '').trim(),
-      toIntBool(input.pinned, 0),
-      Number(input.unread ?? 0),
-      time,
-      input.lastPreview || (kind === 'group' ? `${cleanName} created` : `${cleanName} ready`),
-      cleanEngine,
-      cleanModel,
-      String(input.tone || '').trim(),
-      toIntBool(input.sandbox, 1),
-      JSON.stringify(Array.isArray(input.skills) ? input.skills : []),
-      String(input.keywords ?? cleanName).trim(),
-      JSON.stringify(members),
-      input.agyConversationId || null,
-      toIntBool(input.custom, 1),
-      existingCount + 10,
-      createdAt
-    );
+    return transaction(() => {
+      stmtInsertBot.run(
+        id,
+        kind,
+        cleanName,
+        short,
+        role,
+        subtitle,
+        input.color || palette[0],
+        input.bg1 || palette[1],
+        input.bg2 || palette[2],
+        String(input.avatarUrl || '').trim(),
+        toIntBool(input.pinned, 0),
+        Number(input.unread ?? 0),
+        time,
+        input.lastPreview || (kind === 'group' ? `${cleanName} created` : `${cleanName} ready`),
+        cleanEngine,
+        cleanModel,
+        String(input.tone || '').trim(),
+        toIntBool(input.sandbox, 1),
+        JSON.stringify(Array.isArray(input.skills) ? input.skills : []),
+        String(input.keywords ?? cleanName).trim(),
+        JSON.stringify(members),
+        input.agyConversationId || null,
+        toIntBool(input.custom, 1),
+        existingCount + 10,
+        createdAt
+      );
+      const entity = getEntity(id);
+      ensureDefaultConversation(entity);
 
-    if (kind === 'bot') {
-      const board = getEntity('grp_board');
-      if (board && !board.members.includes(id)) {
-        const nextMembers = [...board.members, id];
-        updateBot('grp_board', {
-          members: nextMembers,
-          role: `${nextMembers.length} members`,
-          subtitle: `${nextMembers.length} members`,
-        });
+      if (kind === 'bot') {
+        const board = getEntity('grp_board');
+        if (board && !board.members.includes(id)) {
+          const nextMembers = [...board.members, id];
+          updateBot('grp_board', {
+            members: nextMembers,
+            role: `${nextMembers.length} members`,
+            subtitle: `${nextMembers.length} members`,
+          });
+        }
       }
-    }
 
-    return getEntity(id);
+      return entity;
+    });
   }
 
   function createGroup(input = {}) {
@@ -616,18 +866,38 @@ export function createDatabase(dataDir = resolveDataDir()) {
 
     if (sets.length === 0) return existing;
 
-    values.push(String(id));
-    db.prepare(`UPDATE bots SET ${sets.join(', ')} WHERE id = ?`).run(...values);
-    return getEntity(id);
+    return transaction(() => {
+      values.push(String(id));
+      db.prepare(`UPDATE bots SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+      const entity = getEntity(id);
+      if (['name', 'pinned', 'unread', 'unreadDelta', 'lastTime', 'lastPreview'].some((key) => patch[key] !== undefined)) {
+        db.prepare(`
+          UPDATE conversations SET title = CASE
+            WHEN title_source = 'default' AND title = ? THEN ? ELSE title END,
+            pinned = ?, unread = ?, last_time = ?, last_preview = ?, updated_at = ?
+          WHERE id = ? AND is_default = 1
+        `).run(existing.name, entity.name, toIntBool(entity.pinned), entity.unread,
+          entity.lastTime, entity.lastPreview, new Date().toISOString(), id);
+      }
+      if (Object.prototype.hasOwnProperty.call(patch, 'agyConversationId')) {
+        if (entity.agyConversationId) setConversationAcpSession(id, id, entity.agyConversationId);
+        else clearConversationAcpSessions(id, id);
+      }
+      return entity;
+    });
   }
 
   function deleteBot(id) {
     const existing = getEntity(id);
     if (!existing || existing.id === 'chief' || existing.kind === 'chief') return false;
 
-    db.exec('BEGIN');
-    try {
-      stmtDeleteThreadMessages.run(existing.id);
+    return transaction(() => {
+      for (const conversationId of getEntityConversationIds(existing.id)) {
+        bumpConversationRevision(conversationId);
+        stmtDeleteThreadMessages.run(conversationId);
+        db.prepare('DELETE FROM dispatch_runs WHERE thread_id = ?').run(conversationId);
+      }
+      clearBotAcpSessions(existing.id);
       const res = stmtDeleteBot.run(existing.id);
 
       if (existing.kind !== 'group') {
@@ -650,12 +920,8 @@ export function createDatabase(dataDir = resolveDataDir()) {
         }
       }
 
-      db.exec('COMMIT');
       return Number(res?.changes || 0) > 0;
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   function getMessages(threadId, opts = {}) {
@@ -676,6 +942,10 @@ export function createDatabase(dataDir = resolveDataDir()) {
       nextCursor: hasMore ? rows[0].id : null,
       hasMore,
     };
+  }
+
+  function getTurnHistory(threadId, userMessageId, limit, includeUser = false) {
+    return stmtTurnHistory.all(threadId, Number(includeUser), userMessageId, limit).reverse().map(rowToMessage);
   }
 
   function saveRun(run, status) {
@@ -720,35 +990,39 @@ export function createDatabase(dataDir = resolveDataDir()) {
     const time = input.time || nowHHMM();
     const createdAt = input.createdAt || new Date().toISOString();
 
-    stmtInsertMessage.run(
-      id,
-      String(input.threadId),
-      role,
-      senderId,
-      type,
-      text,
-      metaJson,
-      time,
-      createdAt
-    );
+    return transaction(() => {
+      const threadId = String(input.threadId);
+      const conversation = getConversation(threadId);
+      if (!conversation || (input.expectedRevision !== undefined && conversation.revision !== input.expectedRevision)) {
+        return null;
+      }
+      const entity = getEntity(conversation.entityId);
+      stmtInsertMessage.run(id, threadId, role, senderId, type, text, metaJson, time, createdAt);
 
-    if (input.updatePreview !== false && type !== 'routing_trace' && text.trim()) {
-      let preview = formatPreview(text);
-      const threadEntity = getEntity(input.threadId);
-      if (threadEntity && threadEntity.kind === 'group' && senderId) {
-        const sender = getEntity(senderId);
-        if (sender?.name) {
-          preview = formatPreview(`${sender.name}: ${text}`);
+      let preview = null;
+      if (input.updatePreview !== false && type !== 'routing_trace') {
+        if (input.previewOverride != null) {
+          preview = input.previewOverride;
+        } else if (text.trim()) {
+          const sender = entity?.kind === 'group' && getEntity(senderId);
+          preview = formatPreview(sender ? `${sender.name}: ${text}` : text);
         }
       }
-      stmtUpdateThreadPreview.run(time, preview, String(input.threadId));
-    }
-
-    if (input.incrementUnread) {
-      stmtIncrementUnread.run(String(input.threadId));
-    }
-
-    return rowToMessage(stmtGetMessage.get(id));
+      db.prepare(`
+        UPDATE conversations SET last_time = COALESCE(?, last_time), last_preview = COALESCE(?, last_preview),
+          unread = unread + ?, last_activity_at = MAX(last_activity_at, ?), updated_at = ?
+        WHERE id = ?
+      `).run(preview === null ? null : time, preview, toIntBool(input.incrementUnread),
+        createdAt, new Date().toISOString(), threadId);
+      if (role === 'user' && type === 'text' && text.trim() && conversation.titleSource === 'default' &&
+          (!conversation.isDefault || /^(?:新对话|new chat)$/i.test(conversation.title))) {
+        const firstLine = text.trim().split(/\r\n?|\n/, 1)[0].trim().replace(/\s+/g, ' ');
+        const title = Array.from(firstLine).slice(0, 36).join('').trimEnd();
+        updateConversation(threadId, { title, titleSource: 'auto' });
+      }
+      if (conversation.isDefault) syncDefaultConversation(threadId);
+      return rowToMessage(stmtGetMessage.get(id));
+    });
   }
 
   function updateMessage(id, patch = {}) {
@@ -808,11 +1082,11 @@ export function createDatabase(dataDir = resolveDataDir()) {
         )
         .get(updated.threadId);
       if (latestRow && latestRow.id === updated.id) {
-        stmtUpdateThreadPreview.run(
-          updated.time || nowHHMM(),
-          formatPreview(updated.text),
-          updated.threadId
-        );
+        transaction(() => {
+          db.prepare('UPDATE conversations SET last_time = ?, last_preview = ?, updated_at = ? WHERE id = ?')
+            .run(updated.time || nowHHMM(), formatPreview(updated.text), new Date().toISOString(), updated.threadId);
+          syncDefaultConversation(updated.threadId);
+        });
       }
     }
 
@@ -820,28 +1094,48 @@ export function createDatabase(dataDir = resolveDataDir()) {
   }
 
   function markRead(threadId) {
-    stmtMarkRead.run(String(threadId));
+    markConversationRead(threadId);
     return getEntity(threadId);
   }
 
+  function markConversationRead(id) {
+    return transaction(() => {
+      db.prepare('UPDATE conversations SET unread = 0, updated_at = ? WHERE id = ? AND unread != 0')
+        .run(new Date().toISOString(), id);
+      syncDefaultConversation(id);
+      return getConversation(id);
+    });
+  }
+
   function resetBotConversation(id) {
-    stmtResetConversation.run(String(id));
+    resetConversation(id);
     return getEntity(id);
   }
 
+  function resetConversation(id) {
+    return transaction(() => {
+      bumpConversationRevision(id);
+      clearConversationAcpSessions(id);
+      return getConversation(id);
+    });
+  }
+
   function clearThreadMessages(threadId) {
-    const tid = String(threadId);
-    db.exec('BEGIN');
-    try {
-      stmtDeleteThreadMessages.run(tid);
-      stmtResetConversation.run(tid);
-      db.prepare("UPDATE bots SET unread = 0, last_preview = '', last_time = '' WHERE id = ?").run(tid);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    return getEntity(tid);
+    clearConversation(threadId);
+    return getEntity(threadId);
+  }
+
+  function clearConversation(id) {
+    return transaction(() => {
+      resetConversation(id);
+      stmtDeleteThreadMessages.run(id);
+      db.prepare(`
+        UPDATE conversations SET unread = 0, last_preview = '', last_time = '', last_activity_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(new Date().toISOString(), new Date().toISOString(), id);
+      syncDefaultConversation(id);
+      return getConversation(id);
+    });
   }
 
   function createDispatchRun(run = {}) {
@@ -930,6 +1224,8 @@ export function createDatabase(dataDir = resolveDataDir()) {
 
   return {
     close,
+    transaction,
+    afterCommit,
     getSetting,
     setSetting,
     listEntities,
@@ -938,16 +1234,34 @@ export function createDatabase(dataDir = resolveDataDir()) {
     createGroup,
     updateBot,
     deleteBot,
+    ensureDefaultConversation,
+    listConversations,
+    getEntityConversationIds,
+    getConversation,
+    createConversation,
+    updateConversation,
+    bumpConversationRevision,
+    deleteConversation,
+    getConversationAcpSession,
+    setConversationAcpSession,
+    clearConversationAcpSessions,
+    clearBotAcpSessions,
+    getClientMessageDedup,
+    acceptClientMessage,
     getMessages,
     getMessagePage,
+    getTurnHistory,
     saveRun,
     interruptStaleRuns,
     getRecentRuns,
     addMessage,
     updateMessage,
     markRead,
+    markConversationRead,
     resetBotConversation,
+    resetConversation,
     clearThreadMessages,
+    clearConversation,
     createDispatchRun,
     updateDispatchRun,
     listDispatchRuns,

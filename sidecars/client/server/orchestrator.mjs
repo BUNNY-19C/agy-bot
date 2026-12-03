@@ -351,6 +351,7 @@ export function createOrchestrator({
 }) {
   const resolvedDataDir = dataDir || resolveDataDir();
   const activeRuns = new Map();
+  const conversationQueues = new Map();
   const pendingPermissions = new Map();
   const permissionTtl = Number.isSafeInteger(permissionTtlMs) && permissionTtlMs > 0 && permissionTtlMs <= 2 ** 31 - 1
     ? permissionTtlMs
@@ -429,35 +430,50 @@ export function createOrchestrator({
     return entity;
   }
 
+  function broadcastConversation(id) {
+    const conversation = db.getConversation(id);
+    if (conversation) {
+      sseHub.broadcast('conversation_updated', { conversation });
+      if (conversation.isDefault) broadcastEntity(conversation.entityId);
+    }
+    return conversation;
+  }
+
   function emitMessage(msgInput, { incrementUnread = false, updatePreview = true, previewOverride = null } = {}) {
-    const time = msgInput.time || nowHHMM();
     const message = db.addMessage({
       ...msgInput,
-      time,
-      updatePreview: false,
-      incrementUnread: false,
+      updatePreview,
+      previewOverride: previewOverride ?? previewText(msgInput.text),
+      incrementUnread,
+    });
+    if (!message) return null;
+
+    db.afterCommit(() => {
+      sseHub.broadcast('message_added', { threadId: msgInput.threadId, message });
+      broadcastConversation(msgInput.threadId);
     });
 
-    const entity = db.getEntity(msgInput.threadId);
-    if (entity && (incrementUnread || updatePreview)) {
-      const patch = {};
-      if (updatePreview) {
-        patch.lastTime = time;
-        patch.lastPreview = previewOverride ?? previewText(msgInput.text);
-      }
-      if (incrementUnread) {
-        patch.unread = (Number(entity.unread) || 0) + 1;
-      }
-      db.updateBot(entity.id, patch);
-    }
+    return { message };
+  }
 
-    sseHub.broadcast('message_added', {
-      threadId: msgInput.threadId,
-      message,
-    });
+  function isRunCurrent(run) {
+    return !run.abortController.signal.aborted &&
+      db.getConversation(run.threadId)?.revision === run.expectedRevision;
+  }
 
-    const updatedEntity = broadcastEntity(msgInput.threadId);
-    return { message, entity: updatedEntity };
+  function assertRunCurrent(run) {
+    if (!isRunCurrent(run)) throw new DOMException('Aborted', 'AbortError');
+  }
+
+  function emitRunMessage(run, msgInput, options) {
+    assertRunCurrent(run);
+    const emitted = emitMessage({
+      ...msgInput,
+      threadId: run.threadId,
+      expectedRevision: run.expectedRevision,
+    }, options);
+    if (!emitted) throw new DOMException('Aborted', 'AbortError');
+    return emitted;
   }
 
   function serializePermission(entry) {
@@ -603,13 +619,14 @@ export function createOrchestrator({
     return `${baseText}\n\n${header}\n${lines.join('\n')}`;
   }
 
-  async function invokeLiveEngine({ run = null, bot, systemPrompt, history = [], userPrompt, signal, onProgress }) {
+  async function invokeLiveEngine({ run, bot, systemPrompt, history = [], userPrompt, signal, onProgress }) {
     const engine = normalizeEngineKind(bot?.engine);
-    const lang = getActiveLang();
+    const lang = run.lang;
     const effectiveUserPrompt =
       run?.attachments?.length
         ? await buildPromptWithAttachments(userPrompt, run.attachments, { engine, lang })
         : userPrompt;
+    assertRunCurrent(run);
 
     if (engine === 'local') {
       const localConfig = getLocalConfig();
@@ -638,8 +655,10 @@ export function createOrchestrator({
       throw new EngineUnavailableError(formatAcpUnavailableMessage(bot, lang));
     }
 
+    const sessionId = db.getConversationAcpSession(run.threadId, bot.id);
     const res = await runAcpTurn({
-      bot,
+      bot: { ...bot, agyConversationId: sessionId },
+      sessionKey: JSON.stringify([run.threadId, bot.id]),
       systemPrompt,
       history,
       userPrompt: effectiveUserPrompt,
@@ -656,9 +675,11 @@ export function createOrchestrator({
       signal,
     });
 
-    if (res?.conversationId && res.conversationId !== bot.agyConversationId) {
-      db.updateBot(bot.id, { agyConversationId: res.conversationId });
-      broadcastEntity(bot.id);
+    assertRunCurrent(run);
+    if (res?.conversationId && res.conversationId !== sessionId) {
+      const saved = db.setConversationAcpSession(run.threadId, bot.id, res.conversationId, run.expectedRevision);
+      if (!saved) throw new DOMException('Aborted', 'AbortError');
+      if (run.threadId === bot.id) broadcastEntity(bot.id);
     }
 
     return {
@@ -668,12 +689,12 @@ export function createOrchestrator({
       toolCalls: Array.isArray(res?.toolCalls) ? res.toolCalls : [],
       completedToolCount: Number(res?.completedToolCount || 0),
       usage: res?.usage || null,
-      conversationId: res?.conversationId || bot.agyConversationId || null,
+      conversationId: res?.conversationId || sessionId,
       model: res?.model || bot.model,
     };
   }
 
-  async function executeCreateBotAction(spec, lang = getActiveLang()) {
+  function executeCreateBotAction(spec, lang) {
     const isZh = lang === 'zh';
     const existingEntities = db.listEntities();
     const palette = pickPalette(existingEntities.length);
@@ -720,7 +741,7 @@ export function createOrchestrator({
       custom: 1,
     });
 
-    await Promise.resolve(writeBotPromptFile(resolvedDataDir, createdBot, lang));
+    writeBotPromptFile(resolvedDataDir, createdBot, lang);
 
     if (db.getEntity('grp_board')) {
       broadcastEntity('grp_board');
@@ -728,6 +749,7 @@ export function createOrchestrator({
 
     const freshBotBeforeMsg = db.getEntity(createdBot.id) || createdBot;
     sseHub.broadcast('bot_created', { bot: freshBotBeforeMsg, entity: freshBotBeforeMsg });
+    sseHub.broadcast('conversation_created', { conversation: db.getConversation(createdBot.id) });
 
     const welcomeText = isZh
       ? `你好，我是新创建的专员「${cleanName}」，职责为：${cleanRole}（关键词：${cleanKeywords}）。\n\n你可以直接在这里单独和我对话，也可以由首席统一派单。`
@@ -753,7 +775,7 @@ export function createOrchestrator({
   }
 
   async function executeDelegationWorkflow({ run, chief, userText, tasks, confirmationText, signal }) {
-    const lang = getActiveLang();
+    const lang = run.lang;
     const isZh = lang === 'zh';
     const allEntities = db.listEntities();
     const validTasks = [];
@@ -779,8 +801,7 @@ export function createOrchestrator({
     }
 
     if (validTasks.length === 0) {
-      emitMessage({
-        threadId: 'chief',
+      emitRunMessage(run, {
         role: 'bot',
         senderId: 'chief',
         type: 'text',
@@ -793,15 +814,17 @@ export function createOrchestrator({
       return;
     }
 
-    const botNames = validTasks.map((t) => t.bot.name);
+    const botNames = validTasks.map((t) => {
+      run.botIds.add(t.bot.id);
+      return t.bot.name;
+    });
     const confirmCopy =
       confirmationText ||
       (isZh
         ? `好，这件事我拆成 ${validTasks.length} 路交给「${botNames.join('」「')}」并行推进，完事汇总给你。`
         : `Dispatching ${validTasks.length} parallel tasks to ${botNames.join(', ')}. I will synthesize once done.`);
 
-    emitMessage({
-      threadId: 'chief',
+    emitRunMessage(run, {
       role: 'bot',
       senderId: 'chief',
       type: 'text',
@@ -813,7 +836,7 @@ export function createOrchestrator({
       try {
         const dr = db.createDispatchRun({
           id: run.runId,
-          threadId: 'chief',
+          threadId: run.threadId,
           botId: 'chief',
           status: 'running',
           summary: previewText(userText, 120),
@@ -848,9 +871,9 @@ export function createOrchestrator({
       steps: traceSteps,
     };
 
-    const { message: traceMsg } = emitMessage(
+    const { message: traceMsg } = emitRunMessage(
+      run,
       {
-        threadId: 'chief',
         role: 'bot',
         senderId: 'chief',
         type: 'routing_trace',
@@ -861,37 +884,35 @@ export function createOrchestrator({
     );
 
     const updateTrace = () => {
+      assertRunCurrent(run);
       const updated = db.updateMessage(traceMsg.id, {
         meta: { ...traceMeta, steps: traceSteps.map((s) => ({ ...s })) },
       });
-      sseHub.broadcast('message_updated', {
-        threadId: 'chief',
-        message: updated || { ...traceMsg, meta: traceMeta },
-      });
+      if (updated) sseHub.broadcast('message_updated', { threadId: run.threadId, message: updated });
     };
 
-    if (mockEngine) {
-      await sleep(60, signal);
-    }
-
-    const dispatchGroup = db.getEntity('grp_dispatch');
+    const dispatchGroup = run.threadId === chief.id ? db.getConversation('grp_dispatch') : null;
+    const emitDispatchLog = (message, previewOverride) => {
+      if (!dispatchGroup) return;
+      assertRunCurrent(run);
+      emitMessage({
+        ...message,
+        threadId: dispatchGroup.id,
+        expectedRevision: dispatchGroup.revision,
+        role: 'bot',
+        type: 'text',
+      }, { incrementUnread: true, previewOverride });
+    };
     if (dispatchGroup) {
       const mentions = validTasks.map((t) => `@${t.bot.name}`).join(' ');
-      emitMessage(
+      emitDispatchLog(
         {
-          threadId: 'grp_dispatch',
-          role: 'bot',
           senderId: 'chief',
-          type: 'text',
           text: isZh
             ? `[派单] 任务：“${previewText(userText, 80)}”。请 ${mentions} 并行分析并回传摘要。`
             : `[Dispatch] Request: "${previewText(userText, 80)}". ${mentions} please report back.`,
         },
-        {
-          incrementUnread: true,
-          updatePreview: true,
-          previewOverride: `[Dispatch] ${botNames.join(', ')}`,
-        }
+        `[Dispatch] ${botNames.join(', ')}`
       );
     }
 
@@ -915,13 +936,11 @@ export function createOrchestrator({
           replyText = generateMockSpecialistReply(bot, brief, lang);
         } else {
           const systemPrompt = buildSpecialistSystemPrompt(bot, lang);
-          const history = db.getMessages(bot.id).slice(-10);
           try {
             const res = await invokeLiveEngine({
               run,
               bot,
               systemPrompt,
-              history,
               userPrompt: `[Dispatched from Chief]\n${brief}`,
               signal,
               onProgress: (prog) => {
@@ -945,13 +964,9 @@ export function createOrchestrator({
           }
         }
 
-        if (signal.aborted) {
-          throw new DOMException('Aborted', 'AbortError');
-        }
-
-        emitMessage(
+        emitRunMessage(
+          run,
           {
-            threadId: bot.id,
             role: 'bot',
             senderId: bot.id,
             type: 'text',
@@ -961,24 +976,17 @@ export function createOrchestrator({
               ...(taskReasoning ? { reasoning: taskReasoning } : {}),
             },
           },
-          { incrementUnread: true, updatePreview: true }
+          { updatePreview: false }
         );
 
         if (dispatchGroup) {
           const receipt = generateMockDispatchReceipt(bot, replyText, lang);
-          emitMessage(
+          emitDispatchLog(
             {
-              threadId: 'grp_dispatch',
-              role: 'bot',
               senderId: bot.id,
-              type: 'text',
               text: receipt,
             },
-            {
-              incrementUnread: true,
-              updatePreview: true,
-              previewOverride: `${bot.name}: ${previewText(receipt, 42)}`,
-            }
+            `${bot.name}: ${previewText(receipt, 42)}`
           );
         }
 
@@ -989,16 +997,7 @@ export function createOrchestrator({
       })
     );
 
-    if (signal.aborted) {
-      if (dispatchRunId && typeof db.updateDispatchRun === 'function') {
-        try {
-          db.updateDispatchRun(dispatchRunId, { status: 'cancelled' });
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
+    assertRunCurrent(run);
 
     const settledOutputs = results.map((r, i) => {
       const bot = validTasks[i].bot;
@@ -1035,8 +1034,8 @@ export function createOrchestrator({
         .map((item, i) => `${i + 1}. [${item.bot.name}] ${previewText(item.replyText, 110)}`)
         .join('\n');
       summaryText = isZh
-        ? `各路专员结果已回传，汇总如下：\n\n${bullets}\n\n可点击下方按钮切入对应窗口查看完整推演。`
-        : `Specialist outputs are back:\n\n${bullets}\n\nClick any chip below to open the full specialist thread.`;
+        ? `各路专员结果已回传，汇总如下：\n\n${bullets}`
+        : `Specialist outputs are back:\n\n${bullets}`;
     } else {
       const synthesisPrompt = isZh
         ? [
@@ -1057,7 +1056,7 @@ export function createOrchestrator({
           run,
           bot: chief,
           systemPrompt: buildChiefSystemPrompt(db.listEntities(), lang, chief),
-          history: db.getMessages('chief').slice(-8),
+          history: db.getTurnHistory(run.threadId, run.userMessage.id, 8),
           userPrompt: synthesisPrompt,
           signal,
           onProgress: (prog) => {
@@ -1090,7 +1089,7 @@ export function createOrchestrator({
 
     const jumpTargets = validTasks.map((t) => ({
       id: t.bot.id,
-      label: isZh ? `查看 ${t.bot.name} 原对话` : `Open ${t.bot.name}`,
+      label: isZh ? `打开 ${t.bot.name} 私聊` : `Open ${t.bot.name}`,
     }));
     if (dispatchGroup) {
       jumpTargets.push({
@@ -1099,9 +1098,9 @@ export function createOrchestrator({
       });
     }
 
-    emitMessage(
+    emitRunMessage(
+      run,
       {
-        threadId: 'chief',
         role: 'bot',
         senderId: 'chief',
         type: 'text',
@@ -1124,7 +1123,7 @@ export function createOrchestrator({
   }
 
   async function runChiefTurn(run, chief, userText, signal) {
-    const lang = getActiveLang();
+    const lang = run.lang;
     const isZh = lang === 'zh';
     let rawReply = '';
     let chiefRes = null;
@@ -1154,7 +1153,7 @@ export function createOrchestrator({
       }
     } else {
       const systemPrompt = buildChiefSystemPrompt(db.listEntities(), lang);
-      const history = db.getMessages('chief').slice(0, -1).slice(-12);
+      const history = db.getTurnHistory(run.threadId, run.userMessage.id, 12);
       chiefRes = await invokeLiveEngine({
         run,
         bot: chief,
@@ -1181,7 +1180,7 @@ export function createOrchestrator({
       rawReply = chiefRes.text;
     }
 
-    if (signal.aborted) return;
+    assertRunCurrent(run);
 
     const { visibleText, actions } = parseActionBlocks(rawReply);
     const createAction = actions.find((a) => a.type === 'CREATE_BOT');
@@ -1189,16 +1188,16 @@ export function createOrchestrator({
     const reasoningMeta = chiefRes ? buildReasoningMeta(chiefRes, run.startedAt) : null;
 
     if (createAction) {
-      const newBot = await executeCreateBotAction(createAction.payload, lang);
+      const newBot = executeCreateBotAction(createAction.payload, lang);
       const chiefText =
         visibleText ||
         (isZh
           ? `已为你创建专员「${newBot.name}」（${newBot.role}），点下方卡片可直接进入私聊。`
           : `Created specialist "${newBot.name}" (${newBot.role}). Click below to open its thread.`);
 
-      emitMessage(
+      emitRunMessage(
+        run,
         {
-          threadId: 'chief',
           role: 'bot',
           senderId: 'chief',
           type: 'text',
@@ -1225,9 +1224,9 @@ export function createOrchestrator({
       return;
     }
 
-    emitMessage(
+    emitRunMessage(
+      run,
       {
-        threadId: 'chief',
         role: 'bot',
         senderId: 'chief',
         type: 'text',
@@ -1239,7 +1238,7 @@ export function createOrchestrator({
   }
 
   async function runDirectBotTurn(run, bot, userText, signal) {
-    const lang = getActiveLang();
+    const lang = run.lang;
     const isZh = lang === 'zh';
     let lastStatusBroadcastAt = 0;
     let lastBroadcastStatus = '';
@@ -1247,9 +1246,9 @@ export function createOrchestrator({
     if (mockEngine) {
       await sleep(70, signal);
       const replyText = generateMockSpecialistReply(bot, userText, lang);
-      emitMessage(
+      emitRunMessage(
+        run,
         {
-          threadId: bot.id,
           role: 'bot',
           senderId: bot.id,
           type: 'text',
@@ -1261,7 +1260,7 @@ export function createOrchestrator({
     }
 
     const systemPrompt = buildSpecialistSystemPrompt(bot, lang);
-    const history = db.getMessages(bot.id).slice(0, -1).slice(-14);
+    const history = db.getTurnHistory(run.threadId, run.userMessage.id, 14);
 
     const res = await invokeLiveEngine({
       run,
@@ -1297,15 +1296,13 @@ export function createOrchestrator({
       },
     });
 
-    if (signal.aborted) return;
-
     const finalText = parseActionBlocks(res.text).visibleText || (isZh ? '已完成处理。' : 'Completed.');
     const reasoningMeta = buildReasoningMeta(res, run.startedAt);
     const time = nowHHMM();
 
-    emitMessage(
+    emitRunMessage(
+      run,
       {
-        threadId: bot.id,
         role: 'bot',
         senderId: bot.id,
         type: 'text',
@@ -1318,13 +1315,14 @@ export function createOrchestrator({
   }
 
   async function runGroupTurn(run, group, userText, signal) {
-    const lang = getActiveLang();
+    const lang = run.lang;
     const isZh = lang === 'zh';
     const entities = db.listEntities();
     const responders = parseGroupMentions(entities, group, userText);
+    for (const responder of responders) run.botIds.add(responder.id);
 
     for (const responder of responders) {
-      if (signal.aborted) break;
+      assertRunCurrent(run);
 
       const turnStartedAt = Date.now();
       run.botId = responder.id;
@@ -1350,9 +1348,7 @@ export function createOrchestrator({
         replyText = generateMockGroupReply(responder, group, userText, lang);
       } else {
         const entityMap = new Map(entities.map((e) => [e.id, e]));
-        const recentMessages = db
-          .getMessages(group.id)
-          .slice(-12)
+        const recentMessages = db.getTurnHistory(run.threadId, run.userMessage.id, 12, true)
           .map((m) => ({
             ...m,
             senderName: m.senderId ? entityMap.get(m.senderId)?.name || m.senderId : (isZh ? '用户' : 'User'),
@@ -1393,11 +1389,9 @@ export function createOrchestrator({
         }
       }
 
-      if (signal.aborted) break;
-
-      emitMessage(
+      emitRunMessage(
+        run,
         {
-          threadId: group.id,
           role: 'bot',
           senderId: responder.id,
           type: 'text',
@@ -1413,33 +1407,78 @@ export function createOrchestrator({
     }
   }
 
-  function clearThread(threadId) {
-    const existing = db.getEntity(threadId);
-    if (!existing) {
-      const err = new Error(`Thread not found: ${threadId}`);
+  function requireConversation(id) {
+    const conversation = db.getConversation(id);
+    if (!conversation) {
+      const err = new Error(`Thread not found: ${id}`);
       err.statusCode = 404;
       throw err;
     }
+    return conversation;
+  }
 
-    for (const run of Array.from(activeRuns.values())) {
-      if (run.threadId === existing.id) {
-        cancelRun(run.runId);
-      }
+  function cancelMatchingRuns(matches) {
+    for (const run of activeRuns.values()) {
+      if (matches(run)) cancelRun(run.runId);
     }
+  }
 
-    const entity = db.clearThreadMessages(existing.id);
-    sseHub.broadcast('thread_cleared', { threadId: existing.id, entity });
-    if (entity) {
-      sseHub.broadcast('entity_updated', { entity });
-    }
+  function clearThread(threadId) {
+    requireConversation(threadId);
+    const conversation = db.clearConversation(threadId);
+    const entity = conversation.isDefault ? db.getEntity(conversation.entityId) : null;
+    db.afterCommit(() => {
+      cancelMatchingRuns((run) => run.threadId === threadId);
+      sseHub.broadcast('thread_cleared', { threadId, entity });
+      broadcastConversation(threadId);
+    });
 
     return {
       cleared: true,
-      threadId: existing.id,
+      threadId,
       entity,
+      conversation,
       runId: null,
       userMessage: null,
     };
+  }
+
+  function resetConversation(id) {
+    requireConversation(id);
+    db.resetConversation(id);
+    cancelMatchingRuns((run) => run.threadId === id);
+    return broadcastConversation(id);
+  }
+
+  function deleteConversation(id) {
+    const { entityId } = requireConversation(id);
+    const result = db.deleteConversation(id);
+    cancelMatchingRuns((run) => run.threadId === id);
+    const { replacementConversation } = result;
+    sseHub.broadcast('conversation_deleted', { id, entityId, replacementConversation });
+    if (replacementConversation) {
+      sseHub.broadcast('conversation_created', { conversation: replacementConversation });
+      sseHub.broadcast('thread_cleared', { threadId: id, entity: db.getEntity(entityId) });
+      broadcastEntity(entityId);
+    }
+    return result;
+  }
+
+  function invalidateBotSessions(botId) {
+    const cleared = db.clearBotAcpSessions(botId);
+    db.afterCommit(() => cancelMatchingRuns((run) => run.botIds.has(botId)));
+    return cleared;
+  }
+
+  function deleteBot(botId) {
+    const ids = db.getEntityConversationIds(botId);
+    const deleted = db.deleteBot(botId);
+    if (!deleted) return false;
+    cancelMatchingRuns((run) => run.botIds.has(botId));
+    for (const id of ids) {
+      sseHub.broadcast('conversation_deleted', { id, entityId: botId, replacementConversation: null });
+    }
+    return true;
   }
 
   function handleUserMessage(threadId, text, opts = {}) {
@@ -1453,15 +1492,11 @@ export function createOrchestrator({
       db.setSetting?.('ui_lang', opts.lang);
     }
 
-    const entity = db.getEntity(threadId);
-    if (!entity) {
-      const err = new Error(`Thread not found: ${threadId}`);
-      err.statusCode = 404;
-      throw err;
-    }
+    const conversation = requireConversation(threadId);
+    const entity = db.getEntity(conversation.entityId);
 
     if (cleanText && /^\/(reset|clear)$/i.test(cleanText)) {
-      return clearThread(entity.id);
+      return clearThread(threadId);
     }
 
     const lang = getActiveLang();
@@ -1473,9 +1508,10 @@ export function createOrchestrator({
       ? `[${isZh ? '附件' : 'Attachment'}] ${attachments.map((a) => a.name).join(', ')}`
       : '';
 
-    const { message: userMessage } = emitMessage(
+    const accepted = emitMessage(
       {
         threadId,
+        expectedRevision: conversation.revision,
         role: 'user',
         senderId: 'user',
         type: 'text',
@@ -1488,6 +1524,12 @@ export function createOrchestrator({
         previewOverride: cleanText ? previewText(cleanText) : previewText(attSummary),
       }
     );
+    if (!accepted) {
+      const error = new Error('Conversation changed before accepting the message');
+      error.statusCode = 409;
+      throw error;
+    }
+    const { message: userMessage } = accepted;
 
     const runId = `run_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const abortController = new AbortController();
@@ -1495,9 +1537,13 @@ export function createOrchestrator({
       runId,
       abortController,
       threadId,
-      threadName: entity.name,
+      threadName: conversation.isDefault ? entity.name : db.getConversation(threadId).title,
       botId: entity.kind === 'group' ? 'chief' : entity.id,
       botName: entity.name,
+      botIds: new Set([entity.id]),
+      acceptedRevision: conversation.revision,
+      userMessage,
+      lang,
       attachments,
       status: 'running',
       label: isZh ? `${entity.name} 正在处理...` : `${entity.name} processing...`,
@@ -1505,35 +1551,43 @@ export function createOrchestrator({
       pendingPermissionCount: 0,
     };
 
+    persistRunStatus(run);
+    db.afterCommit(() => enqueueRun(run, basePrompt));
+    return { runId, userMessage };
+  }
+
+  function enqueueRun(run, basePrompt) {
+    const { runId, threadId, abortController, lang } = run;
+    const isZh = lang === 'zh';
     activeRuns.set(runId, run);
     broadcastRunStatus(run, { status: 'running', label: run.label });
 
-    (async () => {
+    const previous = conversationQueues.get(threadId) || Promise.resolve();
+    const turn = previous.then(async () => {
       try {
-        if (entity.kind === 'chief') {
-          await runChiefTurn(run, entity, basePrompt, abortController.signal);
-        } else if (entity.kind === 'group') {
-          await runGroupTurn(run, entity, basePrompt, abortController.signal);
+        const currentConversation = db.getConversation(threadId);
+        if (abortController.signal.aborted || currentConversation?.revision !== run.acceptedRevision) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const currentEntity = db.getEntity(currentConversation.entityId);
+        run.expectedRevision = currentConversation.revision;
+        if (currentEntity.kind === 'chief') {
+          await runChiefTurn(run, currentEntity, basePrompt, abortController.signal);
+        } else if (currentEntity.kind === 'group') {
+          await runGroupTurn(run, currentEntity, basePrompt, abortController.signal);
         } else {
-          await runDirectBotTurn(run, entity, basePrompt, abortController.signal);
+          await runDirectBotTurn(run, currentEntity, basePrompt, abortController.signal);
         }
 
-        if (!abortController.signal.aborted) {
-          run.status = 'done';
-          activeRuns.delete(runId);
-          broadcastRunStatus(run, { status: 'done', label: '' });
-        }
-      } catch (err) {
+        assertRunCurrent(run);
         activeRuns.delete(runId);
-        if (isAbortError(err) || abortController.signal.aborted) {
-          if (run.status === 'cancelled') return;
-          run.status = 'cancelled';
-          broadcastRunStatus(run, {
-            status: 'cancelled',
-            label: isZh ? '已停止生成' : 'Generation stopped',
-          });
+        broadcastRunStatus(run, { status: 'done', label: '' });
+      } catch (err) {
+        if (isAbortError(err) || !isRunCurrent(run)) {
+          cancelRun(runId);
           return;
         }
+        activeRuns.delete(runId);
 
         const errorText =
           err instanceof EngineUnavailableError
@@ -1542,11 +1596,11 @@ export function createOrchestrator({
               ? `执行遇到异常：${err?.message || String(err)}。请检查引擎配置后重试。`
               : `Execution failed: ${err?.message || String(err)}. Check your engine configuration and retry.`;
 
-        emitMessage(
+        emitRunMessage(
+          run,
           {
-            threadId,
             role: 'bot',
-            senderId: entity.kind === 'group' ? 'chief' : entity.id,
+            senderId: run.botId,
             type: 'text',
             text: errorText,
             meta: { error: true },
@@ -1555,11 +1609,18 @@ export function createOrchestrator({
         );
 
         run.status = 'error';
+        db.updateDispatchRun(runId, { status: 'error', error: errorText });
         broadcastRunStatus(run, { status: 'error', label: '' });
       }
-    })();
-
-    return { runId, userMessage };
+    });
+    const tail = turn.catch((err) => {
+      cancelRun(runId);
+      console.error('[agy-bot] Conversation turn failed:', err);
+    });
+    conversationQueues.set(threadId, tail);
+    void tail.then(() => {
+      if (conversationQueues.get(threadId) === tail) conversationQueues.delete(threadId);
+    });
   }
 
   function ingestToChief({ fromBotId, text }) {
@@ -1577,7 +1638,7 @@ export function createOrchestrator({
       ? `已收到你从「${fromName}」转过来的结论摘要：\n“${snippet}”\n\n已同步到首席上下文，需要继续展开或派单可直接跟我说。`
       : `Received forwarded summary from "${fromName}":\n"${snippet}"\n\nSynced into Chief context. Let me know how you want to follow up.`;
 
-    const { message, entity } = emitMessage(
+    const { message } = emitMessage(
       {
         threadId: 'chief',
         role: 'bot',
@@ -1593,7 +1654,7 @@ export function createOrchestrator({
       }
     );
 
-    return { message, entity };
+    return { message, entity: db.getEntity('chief') };
   }
 
   function cancelRun(runId) {
@@ -1605,6 +1666,7 @@ export function createOrchestrator({
     run.status = 'cancelled';
     run.abortController.abort();
     activeRuns.delete(runId);
+    db.updateDispatchRun(runId, { status: 'cancelled' });
     broadcastRunStatus(run, {
       status: 'cancelled',
       label: isZh ? '已手动停止' : 'Stopped',
@@ -1645,6 +1707,11 @@ export function createOrchestrator({
     activeRuns,
     handleUserMessage,
     clearThread,
+    resetConversation,
+    deleteConversation,
+    invalidateBotSessions,
+    deleteBot,
+    broadcastConversation,
     ingestToChief,
     cancelRun,
     getActiveRuns,

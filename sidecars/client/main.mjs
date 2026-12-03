@@ -158,6 +158,7 @@ const AVATAR_EXT_MIME = new Map([
 ]);
 
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const MAX_TEXT_INLINE_BYTES = 256 * 1024;
 const TEXT_FILE_EXTS = new Set([
   '.txt', '.md', '.json', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
@@ -179,6 +180,16 @@ function isTextAttachment(buf, ext, mimeType) {
     return true;
   }
   return TEXT_FILE_EXTS.has(String(ext || '').toLowerCase());
+}
+
+function uploadTarget(uploadsDir, rawName) {
+  const baseName = path.basename(rawName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+  const ext = path.extname(baseName).toLowerCase().replace(/[^a-z0-9.]/g, '').slice(0, 16);
+  const stem = (ext ? baseName.slice(0, -ext.length) : baseName)
+    .replace(/[^a-zA-Z0-9._\u4e00-\u9fff-]/g, '_').slice(0, 60) || 'file';
+  const safeStem = stem.replace(/[^\x20-\x7e]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'file';
+  const id = `att_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  return { id, name: `${stem}${ext}`, ext, path: path.join(uploadsDir, `${id}-${safeStem}${ext}`) };
 }
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
@@ -352,6 +363,86 @@ export async function startServer(opts = {}) {
   const AVATARS_DIR = path.join(dataDir, 'avatars');
   const UPLOADS_DIR = path.join(dataDir, 'uploads');
 
+  async function handleRawUpload(req, res) {
+    const rejectLargeUpload = () => {
+      res.setHeader('Connection', 'close');
+      req.resume();
+      sendJson(res, 413, { error: 'Attachment exceeds the 8 MiB limit' });
+    };
+    if (Number(req.headers['content-length']) > MAX_UPLOAD_BYTES) {
+      rejectLargeUpload();
+      return;
+    }
+
+    const rawName = decodeParam(String(req.headers['x-file-name'] || 'file')).trim();
+    const { ext, ...attachment } = uploadTarget(UPLOADS_DIR, rawName);
+    const mimeType = String(req.headers['content-type'] || '').trim().toLowerCase();
+    const headerMime = mimeType.split(';', 1)[0].trim();
+    const extensionMime = ALLOWED_IMAGE_MIME.get(ext);
+    const imageMime = headerMime.startsWith('image/') ? headerMime : extensionMime;
+    const imageSpec = ALLOWED_AVATAR_TYPES[imageMime];
+    const header = Buffer.alloc(4096);
+    let size = 0;
+    let tooLarge = false;
+    let error;
+    const tempPath = path.join(UPLOADS_DIR, `.${crypto.randomUUID()}.tmp`);
+    await fs.mkdir(UPLOADS_DIR, { recursive: true });
+    const file = await fs.open(tempPath, 'wx');
+    let renamed = false;
+    try {
+      try {
+        // Keep the socket open long enough to send 413 if a chunk crosses the limit.
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+          if (size + chunk.length > MAX_UPLOAD_BYTES) {
+            tooLarge = true;
+            break;
+          }
+          if (size < header.length) chunk.copy(header, size);
+          size += chunk.length;
+          await file.writeFile(chunk);
+        }
+      } finally {
+        await file.close();
+      }
+
+      const sample = header.subarray(0, Math.min(size, header.length));
+      if (!tooLarge) {
+        const validImage = imageMime === 'image/png'
+          ? sample.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
+          : imageSpec?.check(sample);
+        if (!size) error = 'Attachment payload is required';
+        else if (imageMime && (!validImage || (extensionMime && extensionMime !== imageMime))) {
+          error = 'Invalid or unsupported image attachment';
+        } else {
+          await fs.rename(tempPath, attachment.path);
+          renamed = true;
+        }
+      }
+    } finally {
+      if (!renamed) await fs.rm(tempPath, { force: true });
+    }
+
+    if (tooLarge) {
+      rejectLargeUpload();
+      return;
+    }
+    if (error) {
+      sendJson(res, 400, { error });
+      return;
+    }
+    sendJson(res, 201, {
+      ok: true,
+      attachment: {
+        ...attachment,
+        mimeType: imageMime || mimeType || 'application/octet-stream',
+        size,
+        kind: imageMime ? 'image' : 'file',
+        isText: !imageMime && size <= MAX_TEXT_INLINE_BYTES &&
+          isTextAttachment(header.subarray(0, Math.min(size, header.length)), ext, mimeType),
+      },
+    });
+  }
+
   async function deleteAvatarFileIfManaged(avatarUrl) {
     const raw = String(avatarUrl || '').trim();
     if (!raw.startsWith('/api/avatars/')) return;
@@ -520,7 +611,8 @@ export async function startServer(opts = {}) {
       }
     }
 
-    if (pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD') {
+    if (pathname.startsWith('/api/v2/') ||
+        (pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD')) {
       const hostHeader = String(req.headers.host || '');
       if (!isAllowedHost(hostHeader, req.socket?.remoteAddress, allowedHosts)) {
         sendJson(res, 403, { error: 'Forbidden non-loopback Host header' });
@@ -865,7 +957,101 @@ export async function startServer(opts = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/v2/bootstrap') {
-        sendJson(res, 200, getBootstrapSnapshot());
+        sendJson(res, 200, {
+          ...getBootstrapSnapshot(),
+          conversations: db.listConversations({ limit: 100 }),
+          notifications: serializeNotificationSettings(resolveNotificationSettings(getNotificationSettings())),
+        });
+        return;
+      }
+
+      if (pathname === '/api/v2/conversations' && method === 'GET') {
+        const params = parsedUrl.searchParams;
+        const conversations = db.listConversations({
+          entityId: params.get('entityId'),
+          q: params.get('q'),
+          limit: readLimit(params, 50, 200),
+        });
+        sendJson(res, 200, { conversations });
+        return;
+      }
+
+      if (pathname === '/api/v2/conversations' && method === 'POST') {
+        const { entityId, title } = await readJsonBody(req) || {};
+        if (typeof entityId !== 'string' || !entityId.trim() ||
+            (title !== undefined && typeof title !== 'string')) {
+          sendJson(res, 400, { error: 'A valid entityId and optional title are required' });
+          return;
+        }
+        const conversation = db.createConversation({ entityId: entityId.trim(), title });
+        if (!conversation) {
+          sendJson(res, 404, { error: 'Entity not found' });
+          return;
+        }
+        sseHub.broadcast('conversation_created', { conversation });
+        sendJson(res, 201, { conversation });
+        return;
+      }
+
+      const conversationMatch = pathname.match(/^\/api\/v2\/conversations\/([^/]+)(?:\/(read|clear|reset))?$/);
+      if (conversationMatch) {
+        const id = decodeParam(conversationMatch[1]);
+        const action = conversationMatch[2];
+        if (!action && method === 'PATCH') {
+          const { title, pinned } = await readJsonBody(req) || {};
+          if ((title !== undefined && typeof title !== 'string') ||
+              (pinned !== undefined && typeof pinned !== 'boolean')) {
+            sendJson(res, 400, { error: 'title must be a string and pinned must be a boolean' });
+            return;
+          }
+          const cleanTitle = title?.trim();
+          const conversation = db.updateConversation(id, {
+            title: cleanTitle || undefined,
+            titleSource: cleanTitle ? 'user' : undefined,
+            pinned,
+          });
+          if (!conversation) {
+            sendJson(res, 404, { error: 'Conversation not found' });
+            return;
+          }
+          orchestrator.broadcastConversation(id);
+          sendJson(res, 200, { conversation });
+          return;
+        }
+        if (!action && method === 'DELETE') {
+          const { replacementConversation } = orchestrator.deleteConversation(id);
+          sendJson(res, 200, { ok: true, id, replacementConversation });
+          return;
+        }
+        if (action && method === 'POST') {
+          if (action === 'clear') {
+            const { entity, ...result } = orchestrator.clearThread(id);
+            sendJson(res, 200, { ok: true, conversationId: id, ...result });
+            return;
+          }
+          const conversation = action === 'read'
+            ? db.markConversationRead(id)
+            : orchestrator.resetConversation(id);
+          if (!conversation) {
+            sendJson(res, 404, { error: 'Conversation not found' });
+            return;
+          }
+          if (action === 'read') orchestrator.broadcastConversation(id);
+          sendJson(res, 200, { ok: true, conversation });
+          return;
+        }
+      }
+
+      const v2MessageMatch = pathname.match(/^\/api\/v2\/conversations\/([^/]+)\/messages$/);
+      if (v2MessageMatch && method === 'GET') {
+        const id = decodeParam(v2MessageMatch[1]);
+        if (!db.getConversation(id)) {
+          sendJson(res, 404, { error: 'Conversation not found' });
+          return;
+        }
+        const before = parsedUrl.searchParams.get('before');
+        const limit = readLimit(parsedUrl.searchParams, 50, 200);
+        sendJson(res, 200, { conversationId: id, ...db.getMessagePage(id, { limit, before }) });
         return;
       }
 
@@ -929,6 +1115,7 @@ export async function startServer(opts = {}) {
           lastTime: time,
         });
         sseHub.broadcast('bot_created', { bot: created, entity: created });
+        sseHub.broadcast('conversation_created', { conversation: db.getConversation(created.id) });
         sendJson(res, 201, { group: created, entity: created });
         return;
       }
@@ -950,6 +1137,7 @@ export async function startServer(opts = {}) {
             lastTime: nowHHMM(),
           });
           sseHub.broadcast('bot_created', { bot: created, entity: created });
+          sseHub.broadcast('conversation_created', { conversation: db.getConversation(created.id) });
           sendJson(res, 201, { bot: created, entity: created });
           return;
         }
@@ -1022,18 +1210,13 @@ export async function startServer(opts = {}) {
           type: 'text',
           text: welcomeText,
           time,
-          updatePreview: false,
-          incrementUnread: false,
-        });
-
-        db.updateBot(created.id, {
-          unread: 1,
-          lastTime: time,
-          lastPreview: previewCopy,
+          previewOverride: previewCopy,
+          incrementUnread: true,
         });
 
         const freshBot = db.getEntity(created.id) || created;
         sseHub.broadcast('bot_created', { bot: freshBot, entity: freshBot });
+        sseHub.broadcast('conversation_created', { conversation: db.getConversation(freshBot.id) });
         sseHub.broadcast('message_added', { threadId: freshBot.id, message: welcomeMsg });
 
         sendJson(res, 201, { bot: freshBot, entity: freshBot });
@@ -1049,8 +1232,8 @@ export async function startServer(opts = {}) {
           sendJson(res, 404, { error: 'Bot not found' });
           return;
         }
-        const updated = db.resetBotConversation(botId) || db.getEntity(botId);
-        sseHub.broadcast('entity_updated', { entity: updated });
+        orchestrator.resetConversation(botId);
+        const updated = db.getEntity(botId);
         sendJson(res, 200, { ok: true, bot: updated, entity: updated });
         return;
       }
@@ -1177,26 +1360,23 @@ export async function startServer(opts = {}) {
             patch.subtitle = `${isZh ? '在线' : 'Online'} · ${String(patch.role).trim()}`;
           }
 
-          const shouldResetSession = Boolean(
-            existing.agyConversationId &&
-              ((patch.model !== undefined && patch.model !== existing.model) ||
-                (patch.engine !== undefined && patch.engine !== existing.engine) ||
-                (patch.role !== undefined && patch.role !== existing.role) ||
-                (patch.tone !== undefined && patch.tone !== existing.tone) ||
-                (patch.sandbox !== undefined && Boolean(patch.sandbox) !== Boolean(existing.sandbox)))
-          );
+          const sessionSettingsChanged = (patch.model !== undefined && patch.model !== existing.model) ||
+            (patch.engine !== undefined && patch.engine !== existing.engine) ||
+            (patch.role !== undefined && patch.role !== existing.role) ||
+            (patch.tone !== undefined && patch.tone !== existing.tone) ||
+            (patch.sandbox !== undefined && Boolean(patch.sandbox) !== Boolean(existing.sandbox));
 
-          let updated = db.updateBot(botId, patch) || db.getEntity(botId);
-          let sessionReset = false;
-          if (shouldResetSession) {
-            updated = db.resetBotConversation(botId) || db.getEntity(botId);
-            sessionReset = true;
-          }
+          const { updated, sessionReset } = db.transaction(() => {
+            db.updateBot(botId, patch);
+            const sessionReset = sessionSettingsChanged && orchestrator.invalidateBotSessions(botId);
+            return { updated: db.getEntity(botId), sessionReset };
+          });
           if (updated && updated.kind !== 'group') {
             const lang = db.getSetting('ui_lang', 'en') === 'zh' ? 'zh' : 'en';
             await Promise.resolve(writeBotPromptFile(dataDir, updated, lang));
           }
-          sseHub.broadcast('entity_updated', { entity: updated });
+          if (patch.name !== undefined || patch.pinned !== undefined) orchestrator.broadcastConversation(botId);
+          else sseHub.broadcast('entity_updated', { entity: updated });
           sendJson(res, 200, { bot: updated, entity: updated, sessionReset });
           return;
         }
@@ -1212,7 +1392,7 @@ export async function startServer(opts = {}) {
             return;
           }
 
-          db.deleteBot(botId);
+          orchestrator.deleteBot(botId);
           await deleteAvatarFileIfManaged(existing.avatarUrl);
 
           const updatedBoard = db.getEntity('grp_board');
@@ -1231,6 +1411,11 @@ export async function startServer(opts = {}) {
       }
 
       // POST /api/uploads
+      if (method === 'POST' && pathname === '/api/uploads/raw') {
+        await handleRawUpload(req, res);
+        return;
+      }
+
       if (method === 'POST' && pathname === '/api/uploads') {
         const body = await readJsonBody(req, 12 * 1024 * 1024);
         const rawName = String(body?.name || 'file').trim();
@@ -1254,28 +1439,18 @@ export async function startServer(opts = {}) {
           return;
         }
 
-        const baseName = path.basename(rawName).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
-        const ext = path.extname(baseName).toLowerCase().replace(/[^a-z0-9.]/g, '').slice(0, 16);
-        const stem = (ext ? baseName.slice(0, -ext.length) : baseName).replace(/[^a-zA-Z0-9._\u4e00-\u9fff-]/g, '_').slice(0, 60) || 'file';
-        const displayName = `${stem}${ext}`;
-        const safeFileName = (stem.replace(/[^\x20-\x7e]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'file') + ext;
-
+        const { ext, ...attachment } = uploadTarget(UPLOADS_DIR, rawName);
         const avatarImgSpec = ALLOWED_AVATAR_TYPES[mimeType];
         const isImage = Boolean(avatarImgSpec && avatarImgSpec.check(buf));
         const isText = !isImage && isTextAttachment(buf, ext, mimeType);
 
         await fs.mkdir(UPLOADS_DIR, { recursive: true });
-        const id = `att_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-        const diskName = `${id}-${safeFileName}`;
-        const filePath = path.join(UPLOADS_DIR, diskName);
-        await fs.writeFile(filePath, buf);
+        await fs.writeFile(attachment.path, buf);
 
         sendJson(res, 201, {
           ok: true,
           attachment: {
-            id,
-            name: displayName,
-            path: filePath,
+            ...attachment,
             mimeType: mimeType || (isImage ? avatarImgSpec.mime : 'application/octet-stream'),
             size: buf.length,
             kind: isImage ? 'image' : 'file',
@@ -1301,11 +1476,10 @@ export async function startServer(opts = {}) {
       }
 
       // GET /api/threads/:id/messages & POST /api/threads/:id/messages
-      const threadMsgMatch = pathname.match(/^\/api\/threads\/([^/]+)\/messages$/);
+      const threadMsgMatch = v2MessageMatch || pathname.match(/^\/api\/threads\/([^/]+)\/messages$/);
       if (threadMsgMatch) {
         const threadId = decodeParam(threadMsgMatch[1]);
-        const entity = db.getEntity(threadId);
-        if (!entity) {
+        if (!v2MessageMatch && !db.getEntity(threadId)) {
           sendJson(res, 404, { error: 'Thread not found' });
           return;
         }
@@ -1318,7 +1492,25 @@ export async function startServer(opts = {}) {
         }
 
         if (method === 'POST') {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req) || {};
+          const clientMsgId = v2MessageMatch
+            ? String(body.clientMsgId ?? '')
+            : String(body.clientMsgId || '').trim().slice(0, 64);
+          if (v2MessageMatch && !clientMsgId.isWellFormed()) {
+            sendJson(res, 400, { error: 'Invalid clientMsgId' });
+            return;
+          }
+          const keyParts = [threadId, clientMsgId];
+          const dedupKey = clientMsgId
+            ? (v2MessageMatch ? keyParts.map(encodeURIComponent) : keyParts).join(':')
+            : '';
+          if (v2MessageMatch && dedupKey) {
+            const cached = db.getClientMessageDedup(dedupKey);
+            if (cached) {
+              sendJson(res, cached.status, cached.result);
+              return;
+            }
+          }
           const text = String(body.text || '').trim();
           const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
           if (!text && rawAttachments.length === 0) {
@@ -1373,9 +1565,7 @@ export async function startServer(opts = {}) {
             }
           }
 
-          const clientMsgId = String(body.clientMsgId || '').trim().slice(0, 64);
-          const dedupKey = clientMsgId ? `${threadId}:${clientMsgId}` : '';
-          if (dedupKey) {
+          if (!v2MessageMatch && dedupKey) {
             pruneRecentClientMessages();
             const cached = recentClientMessages.get(dedupKey);
             if (cached && Date.now() - cached.at <= CLIENT_MSG_TTL_MS) {
@@ -1384,12 +1574,19 @@ export async function startServer(opts = {}) {
             }
           }
 
-          const result = orchestrator.handleUserMessage(threadId, text, {
-            lang: body.lang,
-            attachments: validatedAttachments,
-          });
-          const status = result?.cleared ? 200 : 202;
-          if (dedupKey) {
+          const accept = () => {
+            const { conversation, entity, ...result } = orchestrator.handleUserMessage(threadId, text, {
+              lang: body.lang,
+              attachments: validatedAttachments,
+            });
+            if (!result.cleared) return { status: 202, result };
+            return {
+              status: 200,
+              result: v2MessageMatch ? { ...result, conversationId: threadId, conversation } : { ...result, entity },
+            };
+          };
+          const { status, result } = v2MessageMatch && dedupKey ? db.acceptClientMessage(dedupKey, accept) : accept();
+          if (!v2MessageMatch && dedupKey) {
             recentClientMessages.set(dedupKey, { status, result, at: Date.now() });
           }
           sendJson(res, status, result);
@@ -1406,8 +1603,9 @@ export async function startServer(opts = {}) {
           sendJson(res, 404, { error: 'Thread not found' });
           return;
         }
-        const updated = db.markRead(threadId) || db.getEntity(threadId);
-        sseHub.broadcast('entity_updated', { entity: updated });
+        db.markConversationRead(threadId);
+        orchestrator.broadcastConversation(threadId);
+        const updated = db.getEntity(threadId);
         sendJson(res, 200, { ok: true, entity: updated });
         return;
       }
@@ -1421,7 +1619,7 @@ export async function startServer(opts = {}) {
           sendJson(res, 404, { error: 'Thread not found' });
           return;
         }
-        const result = orchestrator.clearThread(threadId);
+        const { conversation, ...result } = orchestrator.clearThread(threadId);
         sendJson(res, 200, { ok: true, ...result });
         return;
       }
