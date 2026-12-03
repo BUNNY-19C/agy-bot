@@ -122,6 +122,7 @@
 
   let svgSeq = 0;
   let eventSource = null;
+  let latestEventId = '';
   let sseSuperseded = false;
   let fallbackPollTimer = null;
   let elapsedTickerTimer = null;
@@ -705,7 +706,7 @@
 
   function resolveApiUrl(url) {
     const target = new URL(url.replace(/^\/+/, './'), window.location.href);
-    if (SIDECAR_TOKEN) target.searchParams.set('token', SIDECAR_TOKEN);
+    if (SIDECAR_TOKEN && url.startsWith('/api/avatars/')) target.searchParams.set('token', SIDECAR_TOKEN);
     return target.href;
   }
 
@@ -717,7 +718,7 @@
     const maxAttempts = allowRetry ? 2 : 1;
     const headers = {
       ...(rawFetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(SIDECAR_TOKEN ? { 'X-Sidecar-Token': SIDECAR_TOKEN } : {}),
+      ...(SIDECAR_TOKEN ? { Authorization: `Bearer ${SIDECAR_TOKEN}`, 'X-Sidecar-Token': SIDECAR_TOKEN } : {}),
       ...(rawFetchOptions.headers || {}),
     };
 
@@ -1896,19 +1897,16 @@
           return;
         }
         try {
-          const resp = await fetch(resolveApiUrl('/api/health'), { cache: 'no-store' });
-          if (resp.ok) {
-            const data = await resp.json().catch(() => null);
-            const restarted = Boolean(
-              data?.ok &&
-                ((prevPid && data.pid && data.pid !== prevPid) ||
-                  (prevStartedAt && data.startedAt && data.startedAt !== prevStartedAt))
-            );
-            if (restarted) {
-              showToast(t('restartedToast'));
-              setTimeout(() => window.location.reload(), 250);
-              return;
-            }
+          const data = await apiFetch('/api/health', { retryOnNetworkError: false });
+          const restarted = Boolean(
+            data?.ok &&
+              ((prevPid && data.pid && data.pid !== prevPid) ||
+                (prevStartedAt && data.startedAt && data.startedAt !== prevStartedAt))
+          );
+          if (restarted) {
+            showToast(t('restartedToast'));
+            setTimeout(() => window.location.reload(), 250);
+            return;
           }
         } catch {
           // retry
@@ -3869,6 +3867,7 @@
     sseSuperseded = false;
     const eventsUrl = new URL('./api/events', window.location.href);
     eventsUrl.searchParams.set('clientId', SSE_CLIENT_ID);
+    if (latestEventId) eventsUrl.searchParams.set('lastEventId', latestEventId);
     if (SIDECAR_TOKEN) {
       eventsUrl.searchParams.set('token', SIDECAR_TOKEN);
     }
@@ -3889,6 +3888,7 @@
 
     eventSource.onopen = markSseAlive;
     eventSource.addEventListener('ready', markSseAlive);
+    eventSource.addEventListener('resync_required', () => refreshSnapshot());
     eventSource.addEventListener('ping', () => {
       lastSseEventAt = Date.now();
       if (!state.sseConnected) markSseAlive();
@@ -3937,6 +3937,7 @@
     eventNames.forEach((evName) => {
       eventSource.addEventListener(evName, (ev) => {
         lastSseEventAt = Date.now();
+        if (ev.lastEventId) latestEventId = ev.lastEventId;
         if (!state.sseConnected) markSseAlive();
         try {
           const parsed = JSON.parse(ev.data);
@@ -3979,6 +3980,7 @@
 
   // --- Bootstrap & Snapshot Sync ---
   function applyBootstrapData(data, { scrollToBottom = false } = {}) {
+    latestEventId = data.latestEventId || '';
     state.entities = Array.isArray(data.entities) ? data.entities : [];
     state.messagesByThread = Object.create(null);
     state.loadedThreads.clear();

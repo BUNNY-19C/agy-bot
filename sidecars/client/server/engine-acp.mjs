@@ -3,16 +3,33 @@
  * Pure Node ESM, zero external dependencies.
  */
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 let defaultProxyConfigGetter = null;
+let defaultModelsListener = null;
 
 export function setAcpProxyConfigGetter(fn) {
   defaultProxyConfigGetter = typeof fn === 'function' ? fn : null;
+}
+
+export function setAcpModelsListener(listener) {
+  defaultModelsListener = listener;
+}
+
+export function redactAcpProxy(proxy) {
+  const safe = { ...proxy };
+  for (const key of ['customUrl', 'effectiveUrl', 'detectedUrl']) {
+    safe[key] = String(safe[key] || '').replace(/^(\w+:\/\/)[^/?#]*@/, '$1');
+  }
+  return safe;
 }
 
 export function validateProxyUrl(raw, { allowEmpty = false } = {}) {
@@ -139,8 +156,8 @@ export async function resolveEffectiveAcpProxy(rawConfig, env = process.env, pla
 
   if (!candidate && platform === 'darwin') {
     try {
-      const scutilOut = execFileSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 1500 });
-      candidate = parseScutilProxyOutput(scutilOut);
+      const { stdout } = await execFileAsync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 1500 });
+      candidate = parseScutilProxyOutput(stdout);
       if (candidate) source = 'system';
     } catch {
       candidate = '';
@@ -175,6 +192,9 @@ export async function resolveEffectiveAcpProxy(rawConfig, env = process.env, pla
 
 export function buildAcpChildEnv(baseEnv = process.env, proxyResolution = null) {
   const out = { ...(baseEnv || {}) };
+  for (const key of Object.keys(out)) {
+    if (/^AGY_BOT_(API_TOKEN|NTFY_(URL|TOKEN)|BARK_URL|WEBHOOK_(URL|SECRET))$/i.test(key)) delete out[key];
+  }
   if (proxyResolution?.mode === 'direct') {
     delete out.HTTP_PROXY;
     delete out.HTTPS_PROXY;
@@ -230,6 +250,7 @@ export function resolveAcpBinary(env = process.env, platform = process.platform)
   const fallbacks =
     platform === 'win32'
       ? [
+          path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'agy', 'bin', 'agy.exe'),
           path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
           path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Programs', 'Antigravity', 'bin', 'agy.exe'),
           path.join(home, '.local', 'bin', 'agy.exe'),
@@ -374,11 +395,38 @@ function normalizeUsage(rawUsage, fallbackUsed = 0) {
   };
 }
 
+const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'rejected']);
+
+async function terminateChild(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null || !proc.pid) return;
+  async function killAndWait(signal, timeoutMs) {
+    return new Promise((resolve) => {
+      const done = (exited) => {
+        clearTimeout(timer);
+        proc.off('exit', onExit);
+        resolve(exited);
+      };
+      const onExit = () => done(true);
+      const timer = setTimeout(() => done(false), timeoutMs);
+      proc.once('exit', onExit);
+      try {
+        proc.kill(signal);
+      } catch {
+        // The process may already be exiting.
+      }
+    });
+  }
+  if (!(await killAndWait('SIGTERM', 500))) {
+    await killAndWait('SIGKILL', 1000);
+  }
+}
+
 export function createAcpClient(clientOpts = {}) {
   let child = null;
   let initPromise = null;
+  let initializing = false;
+  let closePromise = null;
   let seq = 0;
-  let stdoutBuf = '';
   let cachedModels = [];
   let cachedTier = null;
 
@@ -416,8 +464,9 @@ export function createAcpClient(clientOpts = {}) {
 
   function resetProcessState(err) {
     child = null;
-    initPromise = null;
-    stdoutBuf = '';
+    if (!initializing) initPromise = null;
+    for (const listener of sessionListeners.values()) listener.onClose();
+    sessionListeners.clear();
     loadedSessions.clear();
     sessionModels.clear();
     sessionModes.clear();
@@ -462,7 +511,7 @@ export function createAcpClient(clientOpts = {}) {
     });
   }
 
-  function handleIncomingLine(line) {
+  function handleIncomingLine(proc, line) {
     if (!line) return;
     let msg;
     try {
@@ -493,50 +542,28 @@ export function createAcpClient(clientOpts = {}) {
       if (msg.method === 'session/request_permission') {
         const sessionId = msg.params?.sessionId;
         const listener = sessionId ? sessionListeners.get(sessionId) : null;
-        if (listener && typeof listener.onPermission === 'function') {
-          Promise.resolve(listener.onPermission(msg.params))
-            .then((decision) => {
-              if (decision && decision.optionId && !decision.cancelled) {
-                writeJsonRpc({
-                  jsonrpc: '2.0',
-                  id: msg.id,
-                  result: { outcome: { outcome: 'selected', optionId: decision.optionId } },
-                });
-              } else {
-                writeJsonRpc({
-                  jsonrpc: '2.0',
-                  id: msg.id,
-                  result: { outcome: { outcome: 'cancelled' } },
-                });
-              }
-            })
-            .catch(() => {
-              try {
-                writeJsonRpc({
-                  jsonrpc: '2.0',
-                  id: msg.id,
-                  result: { outcome: { outcome: 'cancelled' } },
-                });
-              } catch {
-                // ignore write failure if process exited
-              }
-            });
-        } else {
-          const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
-          const allowOpt =
-            options.find((o) => /allow/i.test(String(o?.kind || o?.optionId || o?.name || ''))) ||
-            options[0];
+        const reply = (decision) => {
+          if (child !== proc) return;
+          const selected = decision?.optionId && !decision.cancelled &&
+            sessionListeners.get(sessionId) === listener && listener.canSelect() &&
+            Array.isArray(msg.params?.options) &&
+            msg.params.options.some((option) => option?.optionId === decision.optionId);
           try {
             writeJsonRpc({
               jsonrpc: '2.0',
               id: msg.id,
-              result: allowOpt?.optionId
-                ? { outcome: { outcome: 'selected', optionId: allowOpt.optionId } }
+              result: selected
+                ? { outcome: { outcome: 'selected', optionId: decision.optionId } }
                 : { outcome: { outcome: 'cancelled' } },
             });
           } catch {
-            // ignore
+            // The process may have closed while the decision was pending.
           }
+        };
+        if (listener?.onPermission) {
+          listener.onPermission(msg.params).then(reply, () => reply());
+        } else {
+          reply();
         }
         return;
       }
@@ -565,8 +592,11 @@ export function createAcpClient(clientOpts = {}) {
   }
 
   async function ensureInitialized() {
+    if (closePromise) throw new Error('ACP client closed');
     if (initPromise) return initPromise;
 
+    let proc;
+    initializing = true;
     initPromise = (async () => {
       const { file, args, env } = getBinaryConfig();
       if (!isExistingFile(file)) {
@@ -591,29 +621,39 @@ export function createAcpClient(clientOpts = {}) {
         spawnEnv = buildAcpChildEnv(env, proxyResolution);
       }
 
+      if (closePromise) throw new Error('ACP client closed');
       const spawnOpts = {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: spawnEnv,
         ...(process.platform === 'win32' && /\.(cmd|bat)$/i.test(file) ? { shell: true } : {}),
       };
-      const proc = spawn(file, args, spawnOpts);
+      proc = spawn(file, args, spawnOpts);
       child = proc;
 
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
+      let stdoutBuf = '';
       let stderrTail = '';
       proc.stderr.on('data', (chunk) => {
-        stderrTail = (stderrTail + chunk.toString()).slice(-1500);
+        stderrTail = (stderrTail + stderrDecoder.write(chunk)).slice(-1500);
+      });
+      proc.stderr.on('end', () => { stderrTail += stderrDecoder.end(); });
+      proc.stdin.on('error', (err) => {
+        if (child === proc) rejectAllPending(err);
       });
 
-      proc.stdout.on('data', (chunk) => {
+      const consumeStdout = (text) => {
         if (child !== proc) return;
-        stdoutBuf += chunk.toString();
+        stdoutBuf += text;
         let idx;
         while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
           const line = stdoutBuf.slice(0, idx).trim();
           stdoutBuf = stdoutBuf.slice(idx + 1);
-          handleIncomingLine(line);
+          handleIncomingLine(proc, line);
         }
-      });
+      };
+      proc.stdout.on('data', (chunk) => consumeStdout(stdoutDecoder.write(chunk)));
+      proc.stdout.on('end', () => consumeStdout(`${stdoutDecoder.end()}\n`));
 
       proc.on('error', (err) => {
         if (child === proc) {
@@ -621,7 +661,13 @@ export function createAcpClient(clientOpts = {}) {
         }
       });
 
-      proc.on('exit', (code, sig) => {
+      proc.on('exit', () => {
+        if (child === proc) {
+          for (const listener of sessionListeners.values()) listener.onClose();
+        }
+      });
+
+      proc.on('close', (code, sig) => {
         if (child === proc) {
           const reason = stderrTail.trim()
             ? `ACP server exited (${code ?? sig}): ${stderrTail.trim().slice(-240)}`
@@ -643,9 +689,14 @@ export function createAcpClient(clientOpts = {}) {
             version: '0.2.2',
           },
         },
-        20000
+        clientOpts.initializeTimeoutMs ?? 20000
       );
-    })().catch((err) => {
+      if (child !== proc) throw new Error('ACP server closed during initialization');
+      initializing = false;
+    })().catch(async (err) => {
+      await terminateChild(proc);
+      if (proc && child === proc) resetProcessState(err);
+      initializing = false;
       initPromise = null;
       throw err;
     });
@@ -659,6 +710,7 @@ export function createAcpClient(clientOpts = {}) {
         modelId: m.modelId,
         name: m.name || m.modelId,
       }));
+      clientOpts.onModels?.(cachedModels);
     }
     if (res?._meta?.antigravity?.tier) {
       cachedTier = res._meta.antigravity.tier;
@@ -759,13 +811,15 @@ export function createAcpClient(clientOpts = {}) {
       }
     }
 
-    const targetMode = bot?.mode === 'strict' ? 'default' : 'auto';
+    // ACP's default mode requests approval. Explicit auto overrides the sandbox flag.
+    const strictMode = bot?.mode === 'strict' || (!bot?.mode && bot?.sandbox === true);
+    const targetMode = strictMode ? 'default' : 'auto';
     if (sessionModes.get(sessionId) !== targetMode) {
       try {
         await sendRequest('session/set_mode', { sessionId, modeId: targetMode }, 10000);
         sessionModes.set(sessionId, targetMode);
       } catch {
-        // Non-fatal
+        if (strictMode) throw new Error('ACP could not enable approval mode for this session');
       }
     }
   }
@@ -773,7 +827,11 @@ export function createAcpClient(clientOpts = {}) {
   function enqueueForSession(queueKey, taskFn) {
     const prev = sessionQueues.get(queueKey) || Promise.resolve();
     const next = prev.then(taskFn, taskFn);
-    sessionQueues.set(queueKey, next.catch(() => {}));
+    const tail = next.catch(() => {});
+    sessionQueues.set(queueKey, tail);
+    tail.then(() => {
+      if (sessionQueues.get(queueKey) === tail) sessionQueues.delete(queueKey);
+    });
     return next;
   }
 
@@ -788,6 +846,7 @@ export function createAcpClient(clientOpts = {}) {
     signal,
     timeoutMs,
     idleTimeoutMs,
+    toolIdleTimeoutMs,
     maxTurnMs,
     cancelDrainTimeoutMs,
   }) {
@@ -805,6 +864,8 @@ export function createAcpClient(clientOpts = {}) {
       maxTurnMs !== undefined
         ? Math.max(1, Number(maxTurnMs) || 1800000)
         : Math.max(effectiveIdleTimeoutMs, 1800000);
+    const defaultToolIdleMs = Math.min(effectiveMaxTurnMs, Math.max(effectiveIdleTimeoutMs, 900_000));
+    const effectiveToolIdleMs = Math.max(1, Number(toolIdleTimeoutMs ?? clientOpts.toolIdleTimeoutMs) || defaultToolIdleMs);
     const rawDrainMs = cancelDrainTimeoutMs ?? clientOpts.cancelDrainTimeoutMs;
     const effectiveCancelDrainMs =
       rawDrainMs !== undefined ? Math.max(1, Number(rawDrainMs) || 10000) : 10000;
@@ -824,12 +885,15 @@ export function createAcpClient(clientOpts = {}) {
       }
 
       await ensureInitialized();
+      const turnProcess = child;
       const sessionId = await ensureSession({ bot, systemPrompt, history, cwd });
       await drainSessionIfCancelling(sessionId);
       if (signal?.aborted) {
         throw signal.reason || makeAbortError();
       }
       await syncModelAndMode(sessionId, bot);
+      if (!turnProcess || child !== turnProcess) throw new Error('ACP server closed before the turn');
+      if (signal?.aborted) throw signal.reason || makeAbortError();
       sessionStates.set(sessionId, { phase: 'running', drainPromise: null, poisoned: false });
 
       let partialText = '';
@@ -839,6 +903,7 @@ export function createAcpClient(clientOpts = {}) {
       const toolOrder = [];
       let settled = false;
       let timeoutError = null;
+      const permissions = new AbortController();
 
       const buildProgressPayload = (status) => {
         const toolCalls = toolOrder.map((id) => toolMap.get(id)).filter(Boolean);
@@ -861,6 +926,7 @@ export function createAcpClient(clientOpts = {}) {
       const abortPromise = new Promise((_, reject) => {
         onAbort = () => {
           settled = true;
+          permissions.abort();
           sendNotification('session/cancel', { sessionId });
           reject(timeoutError || signal?.reason || makeAbortError());
         };
@@ -875,7 +941,14 @@ export function createAcpClient(clientOpts = {}) {
 
       let idleHandle = null;
       let maxTurnHandle = null;
-      let waitingForPermission = false;
+      let activityPhase = 'waiting_model';
+      let pendingPermissionCount = 0;
+
+      function updateToolPhase() {
+        activityPhase = [...toolMap.values()].some((tool) => !TERMINAL_TOOL_STATUSES.has(tool.status))
+          ? 'waiting_tool'
+          : 'waiting_model';
+      }
 
       const pauseIdleWatchdog = () => {
         if (idleHandle) {
@@ -893,6 +966,7 @@ export function createAcpClient(clientOpts = {}) {
         if (settled) return;
         settled = true;
         timeoutError = err;
+        permissions.abort();
         pauseIdleWatchdog();
         clearTimeout(maxTurnHandle);
         sendNotification('session/cancel', { sessionId });
@@ -901,15 +975,17 @@ export function createAcpClient(clientOpts = {}) {
 
       const resetIdleWatchdog = () => {
         pauseIdleWatchdog();
-        if (settled || waitingForPermission) return;
+        const phase = pendingPermissionCount > 0 ? 'waiting_permission' : activityPhase;
+        if (settled || phase === 'waiting_permission') return;
+        const idleMs = phase === 'waiting_tool' ? effectiveToolIdleMs : effectiveIdleTimeoutMs;
         idleHandle = setTimeout(() => {
           triggerTimeout(
             makeTimeoutError(
-              effectiveIdleTimeoutMs,
-              `ACP turn stalled after ${effectiveIdleTimeoutMs}ms without activity`
+              idleMs,
+              `ACP turn stalled after ${idleMs}ms without activity (${phase})`
             )
           );
-        }, effectiveIdleTimeoutMs);
+        }, idleMs);
         idleHandle.unref?.();
       };
 
@@ -920,23 +996,24 @@ export function createAcpClient(clientOpts = {}) {
 
       resetIdleWatchdog();
 
-      sessionListeners.set(sessionId, {
+      const listener = {
+        canSelect: () => !settled && !permissions.signal.aborted,
+        onClose: () => permissions.abort(),
         onUpdate(update) {
-          if (!update || typeof update !== 'object') return;
+          if (settled || !update || typeof update !== 'object') return;
           const kind = update.sessionUpdate;
-          if (kind) {
-            resetIdleWatchdog();
-          }
 
           if (kind === 'agent_thought_chunk') {
             const chunkText = String(update.content?.text || '');
             if (chunkText) {
+              activityPhase = 'waiting_model';
               thinking += chunkText;
               onProgress?.(buildProgressPayload('thinking'));
             }
           } else if (kind === 'agent_message_chunk') {
             const chunkText = String(update.content?.text || '');
             if (chunkText) {
+              activityPhase = 'waiting_model';
               partialText += chunkText;
               onProgress?.(buildProgressPayload('streaming'));
             }
@@ -955,36 +1032,33 @@ export function createAcpClient(clientOpts = {}) {
               toolOrder.push(tcId);
             }
             toolMap.set(tcId, next);
+            updateToolPhase();
             onProgress?.(buildProgressPayload('tool_use'));
           } else if (kind === 'usage_update') {
             if (typeof update.used === 'number') {
               usedTokens = update.used;
             }
           }
+          if (kind) resetIdleWatchdog();
         },
         async onPermission(params) {
-          waitingForPermission = true;
-          pauseIdleWatchdog();
+          if (settled || typeof onPermissionRequest !== 'function') return { cancelled: true };
+          pendingPermissionCount += 1;
+          resetIdleWatchdog();
           try {
-            if (typeof onPermissionRequest === 'function') {
-              return await onPermissionRequest({
-                sessionId,
-                toolCall: params?.toolCall || null,
-                options: Array.isArray(params?.options) ? params.options : [],
-                signal,
-              });
-            }
-            const options = Array.isArray(params?.options) ? params.options : [];
-            const allowOpt =
-              options.find((o) => /allow/i.test(String(o?.kind || o?.optionId || o?.name || ''))) ||
-              options[0];
-            return allowOpt?.optionId ? { optionId: allowOpt.optionId } : { cancelled: true };
+            return await onPermissionRequest({
+              sessionId,
+              toolCall: params?.toolCall || null,
+              options: Array.isArray(params?.options) ? params.options : [],
+              signal: permissions.signal,
+            });
           } finally {
-            waitingForPermission = false;
+            pendingPermissionCount -= 1;
             resetIdleWatchdog();
           }
         },
-      });
+      };
+      sessionListeners.set(sessionId, listener);
 
       let promptRpcPromise = null;
       let promptSettled = false;
@@ -1025,14 +1099,15 @@ export function createAcpClient(clientOpts = {}) {
         };
       } finally {
         settled = true;
+        permissions.abort();
         pauseIdleWatchdog();
         clearTimeout(maxTurnHandle);
         if (signal && onAbort) {
           signal.removeEventListener('abort', onAbort);
         }
-        sessionListeners.delete(sessionId);
+        if (sessionListeners.get(sessionId) === listener) sessionListeners.delete(sessionId);
 
-        if (promptRpcPromise && !promptSettled) {
+        if (child === turnProcess && promptRpcPromise && !promptSettled) {
           const activePrompt = promptRpcPromise;
           const drainPromise = Promise.race([
             activePrompt.then(
@@ -1057,23 +1132,23 @@ export function createAcpClient(clientOpts = {}) {
             }
           });
           sessionStates.set(sessionId, { phase: 'cancelling', drainPromise, poisoned: false });
-        } else if (sessionStates.get(sessionId)?.phase === 'running') {
+        } else if (child === turnProcess && sessionStates.get(sessionId)?.phase === 'running') {
           sessionStates.set(sessionId, { phase: 'idle', drainPromise: null, poisoned: false });
         }
       }
     });
   }
 
-  async function close() {
-    const proc = child;
-    resetProcessState(new Error('ACP client closed'));
-    if (proc && !proc.killed) {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-    }
+  function close() {
+    if (closePromise) return closePromise;
+    closePromise = Promise.resolve().then(async () => {
+      const proc = child;
+      const pendingInitialization = initializing && initPromise;
+      resetProcessState(new Error('ACP client closed'));
+      if (pendingInitialization) await pendingInitialization.catch(() => {});
+      else await terminateChild(proc);
+    });
+    return closePromise;
   }
 
   return {
@@ -1088,7 +1163,7 @@ let defaultClient = null;
 
 function getDefaultClient() {
   if (!defaultClient) {
-    defaultClient = createAcpClient();
+    defaultClient = createAcpClient({ onModels: (models) => defaultModelsListener?.(models) });
   }
   return defaultClient;
 }

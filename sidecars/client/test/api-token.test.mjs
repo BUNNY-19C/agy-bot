@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,22 +33,37 @@ test('API remains open when no token is configured', async (t) => {
 });
 
 test('configured API token protects routes while leaving a public health probe', async (t) => {
-  const request = await startTestServer(t, '  mobile-token  ');
+  const token = randomUUID();
+  const request = await startTestServer(t, `  ${token}  `);
   const health = await request('/api/health');
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true, authRequired: true });
 
-  for (const options of [{}, { headers: { Authorization: 'Bearer wrong-token!' } }]) {
+  for (const options of [{}, { headers: { Authorization: `Bearer ${randomUUID()}` } }]) {
     const response = await request('/api/bootstrap', options);
     assert.equal(response.status, 401);
     assert.deepEqual(await response.json(), { error: 'Unauthorized' });
   }
 
-  const bearer = await request('/api/bootstrap', { headers: { Authorization: 'Bearer mobile-token' } });
+  const bearer = await request('/api/bootstrap', { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(bearer.status, 200);
+  assert.equal(bearer.headers.get('Cache-Control'), 'no-store');
+  assert.equal(bearer.headers.get('Referrer-Policy'), 'no-referrer');
   assert.ok(Array.isArray((await bearer.json()).entities));
 
-  const query = await request('/api/bootstrap?token=mobile-token');
-  assert.equal(query.status, 200);
-  assert.ok(Array.isArray((await query.json()).entities));
+  for (const route of ['/api/bootstrap', '/api/v2/bootstrap', '/api/settings/notifications']) {
+    const query = await request(`${route}?token=${token}`);
+    assert.equal(query.status, 401);
+  }
+
+  const events = await request(`/api/events?token=${token}`);
+  assert.equal(events.status, 200);
+  assert.equal(events.headers.get('Cache-Control'), 'no-store');
+  assert.equal(events.headers.get('Referrer-Policy'), 'no-referrer');
+  await events.body.cancel();
+
+  const media = await request(`/api/media?token=${token}`, { method: 'HEAD' });
+  assert.equal(media.status, 400);
+  const avatar = await request(`/api/avatars/missing.png?token=${token}`);
+  assert.equal(avatar.status, 404);
 });

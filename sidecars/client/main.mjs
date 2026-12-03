@@ -23,10 +23,11 @@ import { writeBotPromptFile } from './server/prompts.mjs';
 import {
   isAcpAvailable,
   resolveAcpBinary,
-  getAcpAvailableModels,
   closeAcpClient,
   normalizeAcpProxyConfig,
+  redactAcpProxy,
   resolveEffectiveAcpProxy,
+  setAcpModelsListener,
   setAcpProxyConfigGetter,
   validateProxyUrl,
 } from './server/engine-acp.mjs';
@@ -39,6 +40,9 @@ import {
 } from './server/engine-local.mjs';
 import { createSseHub } from './server/sse-hub.mjs';
 import { createOrchestrator, nowHHMM } from './server/orchestrator.mjs';
+import {
+  createNotifier, patchNotificationSettings, resolveNotificationSettings, serializeNotificationSettings,
+} from './server/notifier.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +50,15 @@ const WEB_DIR = path.join(__dirname, 'web');
 const ASSETS_DIR = path.resolve(__dirname, '..', '..', 'assets');
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const FALLBACK_ACP_MODELS = [
+  { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+  { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+  { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+  { modelId: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)' },
+  { modelId: 'pro', name: 'Pro (Auto)' },
+  { modelId: 'flash', name: 'Flash (Auto)' },
+  { modelId: 'gemini-4-hydrogen-low', name: 'Gemini 4 Hydrogen (Low)' },
+];
 const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 const TAILSCALE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net(:\d+)?$/i;
 
@@ -231,6 +244,18 @@ function matchesApiToken(candidate, expected) {
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 
+function readLimit(params, fallback, max) {
+  const raw = params.get('limit');
+  if (raw === null) return fallback;
+  const limit = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(limit) || limit < 1) {
+    const error = new Error('limit must be a positive integer');
+    error.statusCode = 400;
+    throw error;
+  }
+  return Math.min(limit, max);
+}
+
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -372,8 +397,17 @@ export async function startServer(opts = {}) {
   }
 
   const db = createDatabase(dataDir);
+  db.interruptStaleRuns();
+  const savedModels = db.getSetting('acp_models', null);
+  let acpModels = Array.isArray(savedModels) && savedModels.length ? savedModels : FALLBACK_ACP_MODELS;
+  setAcpModelsListener((models) => {
+    if (JSON.stringify(models) === JSON.stringify(acpModels) && acpModels !== FALLBACK_ACP_MODELS) return;
+    db.setSetting('acp_models', models);
+    acpModels = models;
+  });
   const sseHub = createSseHub({
     maxClientsPerPort: opts.maxSseClientsPerPort ?? 2,
+    ...opts.sseReplay,
   });
   const recentClientMessages = new Map();
   const CLIENT_MSG_TTL_MS = 60_000;
@@ -406,6 +440,13 @@ export async function startServer(opts = {}) {
 
   setAcpProxyConfigGetter(() => getAcpProxyConfig());
 
+  async function getPublicProxy() {
+    return redactAcpProxy(await resolveEffectiveAcpProxy(getAcpProxyConfig()));
+  }
+
+  const getNotificationSettings = () => db.getSetting('notifications', {});
+  const notifier = createNotifier({ getSettings: getNotificationSettings });
+
   function serializeLocalSettings(cfg) {
     const hasApiKey = Boolean(cfg.apiKey);
     return {
@@ -423,10 +464,25 @@ export async function startServer(opts = {}) {
     sseHub,
     getLocalConfig: getLocalLlmConfig,
     mockEngine,
+    permissionTtlMs: opts.permissionTtlMs,
+    notifier,
   });
 
   function resolveCloudEngineKind() {
     return isAcpAvailable() ? 'acp' : 'none';
+  }
+
+  function getBootstrapSnapshot() {
+    return {
+      entities: db.listEntities(),
+      activeRuns: orchestrator.getActiveRuns(),
+      pendingPermissions: orchestrator.getPendingPermissions(),
+      acpAvailable: isAcpAvailable(),
+      acpModels,
+      latestEventId: sseHub.latestEventId(),
+      uiLang: db.getSetting('ui_lang', null),
+      uiTheme: db.getSetting('ui_theme', 'dark'),
+    };
   }
 
   let primaryPort = 0;
@@ -448,8 +504,13 @@ export async function startServer(opts = {}) {
     const pathname = parsedUrl.pathname;
 
     if (authRequired && pathname.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
       const bearer = req.headers.authorization?.match(/^Bearer +(.+)$/i)?.[1];
-      if (!matchesApiToken(bearer, apiToken) && !matchesApiToken(parsedUrl.searchParams.get('token'), apiToken)) {
+      const queryAuthAllowed = (method === 'GET' || method === 'HEAD') &&
+        (pathname === '/api/events' || pathname === '/api/media' || pathname.startsWith('/api/avatars/'));
+      if (!matchesApiToken(bearer, apiToken) &&
+          !(queryAuthAllowed && matchesApiToken(parsedUrl.searchParams.get('token'), apiToken))) {
         if ((method === 'GET' || method === 'HEAD') && pathname === '/api/health') {
           sendJson(res, 200, { ok: true, authRequired });
         } else {
@@ -479,6 +540,7 @@ export async function startServer(opts = {}) {
           res.writeHead(200, {
             'Content-Type': staticEntry.type,
             'Cache-Control': 'no-store',
+            'Referrer-Policy': 'no-referrer',
             'Content-Length': buf.length,
           });
           if (method === 'HEAD') {
@@ -536,12 +598,12 @@ export async function startServer(opts = {}) {
           return;
         }
 
-        const buf = await fs.readFile(resolvedPath);
+        const buf = method === 'HEAD' ? null : await fs.readFile(resolvedPath);
         res.writeHead(200, {
           'Content-Type': resolvedMime,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
-          'Content-Length': buf.length,
+          'Content-Length': buf?.length ?? st.size,
         });
         if (method === 'HEAD') {
           res.end();
@@ -581,7 +643,7 @@ export async function startServer(opts = {}) {
         const buf = await fs.readFile(resolvedAvatar);
         res.writeHead(200, {
           'Content-Type': mimeType,
-          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Cache-Control': authRequired ? 'no-store' : 'public, max-age=31536000, immutable',
           'X-Content-Type-Options': 'nosniff',
           'Content-Length': buf.length,
         });
@@ -597,7 +659,7 @@ export async function startServer(opts = {}) {
       if ((method === 'GET' || (authRequired && method === 'HEAD')) && pathname === '/api/health') {
         const cloudEngine = resolveCloudEngineKind();
         const localCfg = getLocalLlmConfig();
-        const acpProxy = await resolveEffectiveAcpProxy(getAcpProxyConfig());
+        const acpProxy = await getPublicProxy();
         sendJson(res, 200, {
           ok: true,
           authRequired,
@@ -708,7 +770,7 @@ export async function startServer(opts = {}) {
       // GET /api/settings/acp-proxy & PATCH /api/settings/acp-proxy
       if (pathname === '/api/settings/acp-proxy') {
         if (method === 'GET') {
-          const payload = await resolveEffectiveAcpProxy(getAcpProxyConfig());
+          const payload = await getPublicProxy();
           sendJson(res, 200, payload);
           return;
         }
@@ -726,7 +788,9 @@ export async function startServer(opts = {}) {
           if (body.customUrl !== undefined || body.url !== undefined) {
             const rawUrl = body.customUrl !== undefined ? body.customUrl : body.url;
             try {
-              nextCustomUrl = validateProxyUrl(rawUrl, { allowEmpty: modeRaw !== 'custom' });
+              const validatedUrl = validateProxyUrl(rawUrl, { allowEmpty: modeRaw !== 'custom' });
+              const publicUrl = redactAcpProxy(current).customUrl;
+              if (validatedUrl !== publicUrl) nextCustomUrl = validatedUrl;
             } catch (err) {
               sendJson(res, 400, { error: err?.message || 'Invalid proxy URL' });
               return;
@@ -738,9 +802,34 @@ export async function startServer(opts = {}) {
 
           db.setSetting('acp_proxy', { mode: modeRaw, customUrl: nextCustomUrl });
           await closeAcpClient();
-          const payload = await resolveEffectiveAcpProxy(getAcpProxyConfig());
+          const payload = await getPublicProxy();
           sseHub.broadcast('acp_proxy_updated', payload);
           sendJson(res, 200, payload);
+          return;
+        }
+      }
+
+      if (pathname === '/api/settings/notifications') {
+        if (method === 'GET') {
+          sendJson(res, 200, serializeNotificationSettings(resolveNotificationSettings(getNotificationSettings())));
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            sendJson(res, 400, { error: 'Expected a settings object' });
+            return;
+          }
+          let updates;
+          try {
+            updates = await patchNotificationSettings(getNotificationSettings(), body);
+          } catch (err) {
+            sendJson(res, 400, { error: err.message });
+            return;
+          }
+          const updated = { ...getNotificationSettings(), ...updates };
+          db.setSetting('notifications', updated);
+          sendJson(res, 200, serializeNotificationSettings(resolveNotificationSettings(updated)));
           return;
         }
       }
@@ -775,35 +864,32 @@ export async function startServer(opts = {}) {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/v2/bootstrap') {
+        sendJson(res, 200, getBootstrapSnapshot());
+        return;
+      }
+
       // GET /api/bootstrap
       if (method === 'GET' && pathname === '/api/bootstrap') {
-        const entities = db.listEntities();
-        const messagesByThread = {};
-        for (const entity of entities) {
-          messagesByThread[entity.id] = db.getMessages(entity.id);
-        }
         const localCfg = getLocalLlmConfig();
-        const localLlm = await listLocalModels({ config: localCfg });
-        const acpProxy = await resolveEffectiveAcpProxy(getAcpProxyConfig());
-        const cloudEngine = resolveCloudEngineKind();
+        const [localLlm, acpProxy] = await Promise.all([
+          listLocalModels({ config: localCfg }),
+          getPublicProxy(),
+        ]);
+        const snapshot = getBootstrapSnapshot();
+        const messagesByThread = Object.fromEntries(snapshot.entities.map(({ id }) => [id, db.getMessages(id)]));
         sendJson(res, 200, {
-          entities,
+          ...snapshot,
           messagesByThread,
-          cloudEngine,
-          acpAvailable: isAcpAvailable(),
+          cloudEngine: snapshot.acpAvailable ? 'acp' : 'none',
           acpBin: resolveAcpBinary() || null,
-          acpModels: getAcpAvailableModels(),
           acpProxy,
           localWebSearchAvailable: isLocalWebSearchAvailable(),
           localSettings: serializeLocalSettings(localCfg),
           localLlm,
           omlx: localLlm,
-          uiLang: db.getSetting('ui_lang', null),
-          uiTheme: db.getSetting('ui_theme', 'dark'),
           mockEngine,
           standaloneUrl: getStandaloneUrl(),
-          activeRuns: orchestrator.getActiveRuns(),
-          pendingPermissions: orchestrator.getPendingPermissions(),
         });
         return;
       }
@@ -820,7 +906,8 @@ export async function startServer(opts = {}) {
             : isStandaloneSocket
               ? 8
               : 2;
-        sseHub.addClient(req, res, { clientId, maxClients });
+        const lastEventId = req.headers['last-event-id'] ?? parsedUrl.searchParams.get('lastEventId');
+        sseHub.addClient(req, res, { clientId, maxClients, lastEventId });
         return;
       }
 
@@ -1224,8 +1311,9 @@ export async function startServer(opts = {}) {
         }
 
         if (method === 'GET') {
-          const messages = db.getMessages(threadId);
-          sendJson(res, 200, { threadId, messages });
+          const before = parsedUrl.searchParams.get('before');
+          const limit = readLimit(parsedUrl.searchParams, before ? 50 : 200, 200);
+          sendJson(res, 200, db.getMessagePage(threadId, { limit, before }));
           return;
         }
 
@@ -1348,10 +1436,17 @@ export async function startServer(opts = {}) {
           cancelled: Boolean(body.cancelled),
         });
         if (!result.ok) {
-          sendJson(res, 404, { error: 'Permission request not found or already resolved' });
+          if (result.reason === 'invalid_option') sendJson(res, 400, { error: 'Invalid permission option' });
+          else sendJson(res, 404, { error: 'Permission request not found or already resolved' });
           return;
         }
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/runs/recent') {
+        const limit = readLimit(parsedUrl.searchParams, 50, 200);
+        sendJson(res, 200, { runs: db.getRecentRuns(limit) });
         return;
       }
 
@@ -1414,6 +1509,7 @@ export async function startServer(opts = {}) {
 
     await orchestrator.shutdown();
     setAcpProxyConfigGetter(null);
+    setAcpModelsListener(null);
 
     sseHub.closeAll();
     await Promise.all([closeHttpServer(server), closeHttpServer(secondaryServer)]);

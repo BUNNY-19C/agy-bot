@@ -387,11 +387,17 @@ async function streamOneLocalRound({
     }
   };
 
+  let sawDone = false;
+  let sawFinishReason = false;
   const handleSseLine = (rawLine) => {
     const line = rawLine.trim();
     if (!line || !line.startsWith('data:')) return;
     const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') return;
+    if (!data) return;
+    if (data === '[DONE]') {
+      sawDone = true;
+      return;
+    }
 
     onActivity?.();
 
@@ -408,6 +414,9 @@ async function streamOneLocalRound({
 
     const choice = chunk?.choices?.[0];
     if (!choice) return;
+    if (typeof choice.finish_reason === 'string' && choice.finish_reason.trim()) {
+      sawFinishReason = true;
+    }
 
     const delta = choice.delta || {};
     const reasoningDelta =
@@ -438,21 +447,29 @@ async function streamOneLocalRound({
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    onActivity?.();
-    buffer += decoder.decode(value, { stream: true });
-    let newlineIdx;
-    while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, newlineIdx);
-      buffer = buffer.slice(newlineIdx + 1);
-      handleSseLine(line);
+  try {
+    while (!sawDone) {
+      const { done, value } = await reader.read();
+      if (done) {
+        handleSseLine(buffer + decoder.decode());
+        break;
+      }
+      onActivity?.();
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx;
+      while (!sawDone && (newlineIdx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        handleSseLine(line);
+      }
     }
+    if (sawDone) await reader.cancel().catch(() => {});
+  } finally {
+    reader.releaseLock();
   }
 
-  if (buffer.trim()) {
-    handleSseLine(buffer);
+  if (!sawDone && !sawFinishReason) {
+    throw new Error('Local LLM response ended before a completion marker');
   }
 
   const { displayThinking: finalThinking, displayText: finalText } = splitInlineThinkTags(

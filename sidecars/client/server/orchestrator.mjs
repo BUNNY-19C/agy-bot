@@ -346,10 +346,29 @@ export function createOrchestrator({
   sseHub,
   getLocalConfig = () => resolveLocalConfig(),
   mockEngine = process.env.AGY_BOT_MOCK_ENGINE === '1',
+  permissionTtlMs = Number(process.env.AGY_BOT_PERMISSION_TTL_MS),
+  notifier,
 }) {
   const resolvedDataDir = dataDir || resolveDataDir();
   const activeRuns = new Map();
   const pendingPermissions = new Map();
+  const permissionTtl = Number.isSafeInteger(permissionTtlMs) && permissionTtlMs > 0 && permissionTtlMs <= 2 ** 31 - 1
+    ? permissionTtlMs
+    : 600_000;
+
+  function persistRunStatus(run) {
+    const status = run.status === 'done' ? 'completed'
+      : run.status === 'error' || run.status === 'cancelled' ? run.status
+        : run.pendingPermissionCount > 0 ? 'waiting_permission' : 'running';
+    if (run.persistedStatus === status) return false;
+    run.persistedStatus = status;
+    db.saveRun?.(run, status);
+    return true;
+  }
+
+  function notify(type, eventId, run, botName = run?.botName, threadName = run?.threadName) {
+    notifier?.notify({ type, eventId, botName, threadName, durationMs: run ? Date.now() - run.startedAt : 0 });
+  }
 
   function getActiveLang() {
     const saved = typeof db.getSetting === 'function' ? db.getSetting('ui_lang', 'en') : 'en';
@@ -358,6 +377,7 @@ export function createOrchestrator({
 
   function broadcastRunStatus(run, extra = {}) {
     const status = extra.status || run.status;
+    if (run.abortController.signal.aborted && status !== 'cancelled') return;
     const active = status === 'running' || status === 'streaming' || status === 'tool_calling';
     const nextBotId = extra.botId ?? run.botId;
     const nextBotName = extra.botName ?? run.botName;
@@ -380,7 +400,8 @@ export function createOrchestrator({
     run.partialText = nextPartialText;
     run.model = nextModel;
 
-    sseHub.broadcast('run_status', {
+    const statusChanged = persistRunStatus(run);
+    const eventId = sseHub.broadcast('run_status', {
       runId: run.runId,
       threadId: run.threadId,
       botId: nextBotId,
@@ -396,6 +417,8 @@ export function createOrchestrator({
       startedAt: run.startedAt,
       active,
     });
+    if (statusChanged && status === 'done') notify('run_completed', eventId, run);
+    if (statusChanged && status === 'error') notify('run_error', eventId, run);
   }
 
   function broadcastEntity(entityId) {
@@ -447,6 +470,7 @@ export function createOrchestrator({
       toolCall: entry.toolCall,
       options: entry.options,
       createdAt: entry.createdAt,
+      expiresAt: entry.expiresAt,
     };
   }
 
@@ -454,13 +478,18 @@ export function createOrchestrator({
     const id = `perm_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     return new Promise((resolve) => {
       let settled = false;
+      let timer;
       const finish = (decision) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         if (signal && onAbort) {
           signal.removeEventListener('abort', onAbort);
         }
-        pendingPermissions.delete(id);
+        if (pendingPermissions.delete(id) && run) {
+          run.pendingPermissionCount -= 1;
+          persistRunStatus(run);
+        }
         sseHub.broadcast('permission_resolved', {
           id,
           runId: run?.runId || null,
@@ -474,12 +503,13 @@ export function createOrchestrator({
       const onAbort = () => finish({ cancelled: true });
       if (signal) {
         if (signal.aborted) {
-          finish({ cancelled: true });
+          resolve({ cancelled: true });
           return;
         }
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
+      const createdAt = Date.now();
       const entry = {
         id,
         runId: run?.runId || null,
@@ -488,20 +518,33 @@ export function createOrchestrator({
         botName: bot.name,
         toolCall: toolCall || null,
         options: Array.isArray(options) ? options : [],
-        createdAt: Date.now(),
+        createdAt,
+        expiresAt: createdAt + permissionTtl,
         finish,
       };
       pendingPermissions.set(id, entry);
-      sseHub.broadcast('permission_request', serializePermission(entry));
+      if (run) {
+        run.pendingPermissionCount += 1;
+        persistRunStatus(run);
+      }
+      timer = setTimeout(onAbort, permissionTtl);
+      timer.unref?.();
+      const eventId = sseHub.broadcast('permission_request', serializePermission(entry));
+      notify('permission_request', eventId, run, bot.name, run?.threadName ?? bot.name);
     });
   }
 
   function resolvePermission(permId, { optionId = null, cancelled = false } = {}) {
     const entry = pendingPermissions.get(permId);
-    if (!entry) {
+    if (!entry || Date.now() >= entry.expiresAt) {
+      entry?.finish({ cancelled: true });
       return { ok: false, id: permId };
     }
-    entry.finish(cancelled || !optionId ? { cancelled: true } : { optionId: String(optionId) });
+    if (!cancelled && optionId != null &&
+        (typeof optionId !== 'string' || !optionId || !entry.options.some((option) => option?.optionId === optionId))) {
+      return { ok: false, id: permId, reason: 'invalid_option' };
+    }
+    entry.finish(cancelled || optionId == null ? { cancelled: true } : { optionId });
     return { ok: true, id: permId };
   }
 
@@ -1452,12 +1495,14 @@ export function createOrchestrator({
       runId,
       abortController,
       threadId,
+      threadName: entity.name,
       botId: entity.kind === 'group' ? 'chief' : entity.id,
       botName: entity.name,
       attachments,
       status: 'running',
       label: isZh ? `${entity.name} 正在处理...` : `${entity.name} processing...`,
       startedAt: Date.now(),
+      pendingPermissionCount: 0,
     };
 
     activeRuns.set(runId, run);
@@ -1481,6 +1526,7 @@ export function createOrchestrator({
       } catch (err) {
         activeRuns.delete(runId);
         if (isAbortError(err) || abortController.signal.aborted) {
+          if (run.status === 'cancelled') return;
           run.status = 'cancelled';
           broadcastRunStatus(run, {
             status: 'cancelled',

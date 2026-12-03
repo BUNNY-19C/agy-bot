@@ -195,6 +195,22 @@ export function createDatabase(dataDir = resolveDataDir()) {
     CREATE INDEX IF NOT EXISTS idx_messages_thread_created
       ON messages (thread_id, created_at);
 
+    -- SQLite includes rowid as the trailing key in this index.
+    CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages (thread_id);
+
+    CREATE TABLE IF NOT EXISTS runs (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      thread_name TEXT NOT NULL,
+      bot_id TEXT NOT NULL,
+      bot_name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_runs_recent ON runs (updated_at DESC);
+
     CREATE TABLE IF NOT EXISTS dispatch_runs (
       id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL,
@@ -267,6 +283,14 @@ export function createDatabase(dataDir = resolveDataDir()) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtGetMessage = db.prepare('SELECT * FROM messages WHERE id = ?');
+  const stmtMessagePage = db.prepare(`
+    SELECT * FROM messages WHERE thread_id = ? ORDER BY rowid DESC LIMIT ?
+  `);
+  const stmtEarlierMessages = db.prepare(`
+    SELECT * FROM messages
+    WHERE thread_id = ? AND rowid < (SELECT rowid FROM messages WHERE id = ? AND thread_id = ?)
+    ORDER BY rowid DESC LIMIT ?
+  `);
   const stmtUpdateThreadPreview = db.prepare(
     'UPDATE bots SET last_time = ?, last_preview = ? WHERE id = ?'
   );
@@ -279,6 +303,18 @@ export function createDatabase(dataDir = resolveDataDir()) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtGetDispatchRun = db.prepare('SELECT * FROM dispatch_runs WHERE id = ?');
+
+  const stmtSaveRun = db.prepare(`
+    INSERT INTO runs (id, thread_id, thread_name, bot_id, bot_name, status, started_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET bot_id = excluded.bot_id, bot_name = excluded.bot_name,
+      status = excluded.status, updated_at = excluded.updated_at
+  `);
+  const stmtRecentRuns = db.prepare(`
+    SELECT id AS runId, thread_id AS threadId, thread_name AS threadName, bot_id AS botId,
+      bot_name AS botName, status, started_at AS startedAt, updated_at AS updatedAt
+    FROM runs ORDER BY updated_at DESC, rowid DESC LIMIT ?
+  `);
 
   const stmtGetSetting = db.prepare('SELECT value_json FROM app_settings WHERE key = ?');
   const stmtSetSetting = db.prepare(`
@@ -624,20 +660,38 @@ export function createDatabase(dataDir = resolveDataDir()) {
 
   function getMessages(threadId, opts = {}) {
     const limit = Math.max(1, Math.min(1000, Number(opts?.limit || 200)));
-    const rows = db
-      .prepare(
-        `
-        SELECT * FROM (
-          SELECT rowid AS _rid, * FROM messages
-          WHERE thread_id = ?
-          ORDER BY rowid DESC
-          LIMIT ?
-        )
-        ORDER BY _rid ASC
-        `
-      )
-      .all(String(threadId), limit);
-    return rows.map(rowToMessage);
+    return stmtMessagePage.all(String(threadId), limit).reverse().map(rowToMessage);
+  }
+
+  function getMessagePage(threadId, { limit, before }) {
+    const id = String(threadId);
+    const rows = before
+      ? stmtEarlierMessages.all(id, before, id, limit + 1)
+      : stmtMessagePage.all(id, limit + 1);
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    return {
+      threadId: id,
+      messages: rows.reverse().map(rowToMessage),
+      nextCursor: hasMore ? rows[0].id : null,
+      hasMore,
+    };
+  }
+
+  function saveRun(run, status) {
+    stmtSaveRun.run(run.runId, run.threadId, run.threadName, run.botId, run.botName,
+      status, run.startedAt, Date.now());
+  }
+
+  function interruptStaleRuns() {
+    db.prepare("UPDATE runs SET status = 'interrupted', updated_at = ? WHERE status IN ('running', 'waiting_permission')")
+      .run(Date.now());
+    db.prepare("UPDATE dispatch_runs SET status = 'interrupted', updated_at = ? WHERE status IN ('running', 'waiting_permission')")
+      .run(new Date().toISOString());
+  }
+
+  function getRecentRuns(limit) {
+    return stmtRecentRuns.all(limit).map((row) => ({ ...row }));
   }
 
   function addMessage(threadIdOrMsg, maybeMsg) {
@@ -885,6 +939,10 @@ export function createDatabase(dataDir = resolveDataDir()) {
     updateBot,
     deleteBot,
     getMessages,
+    getMessagePage,
+    saveRun,
+    interruptStaleRuns,
+    getRecentRuns,
     addMessage,
     updateMessage,
     markRead,

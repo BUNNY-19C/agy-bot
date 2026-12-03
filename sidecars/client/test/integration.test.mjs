@@ -505,7 +505,7 @@ test('resolveAcpBinary discovers binary via AGY_BOT_ACP_BIN and PATH', async () 
   }
 });
 
-test('ACP engine lifecycle + HTTP/SSE permission & cancel E2E', async () => {
+test('ACP engine lifecycle + HTTP/SSE permission, cancel, and notifications E2E', async (t) => {
   const tempDir = await createTempDir('agy-bot-acp-e2e-');
   const dataDir = path.join(tempDir, 'data');
   const mockAcpBin = path.join(tempDir, 'mock-acp.mjs');
@@ -561,6 +561,10 @@ process.stdin.on('data', (chunk) => {
         activePrompts.set(sid, msg.id);
         return;
       }
+      send({
+        jsonrpc: '2.0', id: 99, method: 'session/request_permission',
+        params: { sessionId: 'orphan', options: [{ optionId: 'allow_once', kind: 'allow_once' }] }
+      });
       const permId = ++permSeq;
       pendingPerm.set(permId, { promptId: msg.id, sid });
       send({
@@ -576,6 +580,7 @@ process.stdin.on('data', (chunk) => {
           ]
         }
       });
+      if (text.includes('EXIT_AFTER_PERMISSION')) setTimeout(() => process.exit(19), 250);
     } else if (msg.method === 'session/cancel') {
       const sid = msg.params?.sessionId;
       const promptId = activePrompts.get(sid);
@@ -599,7 +604,7 @@ process.stdin.on('data', (chunk) => {
   assert.equal(mapAcpModelId('pro'), 'gemini-4-neon-high');
   assert.equal(mapAcpModelId('flash'), 'gemini-4-hydrogen-high');
 
-  const client = createAcpClient({ bin: mockAcpBin, args: [] });
+  const client = createAcpClient({ bin: process.execPath, args: [mockAcpBin] });
   try {
     const staleTurn = await client.runTurn({
       bot: { id: 'b1', name: 'B1', model: 'flash', agyConversationId: 'old-stale-id' },
@@ -609,7 +614,15 @@ process.stdin.on('data', (chunk) => {
       onPermissionRequest: async ({ options }) => ({ optionId: options[0].optionId }),
     });
     assert.equal(staleTurn.text, 'APPROVED:allow_once');
+    const noHandler = await client.runTurn({ bot: { id: 'b1' }, userPrompt: 'no handler' });
+    assert.equal(noHandler.text, 'APPROVED:cancelled');
+    const invalidDecision = await client.runTurn({
+      bot: { id: 'b1' }, userPrompt: 'invalid decision',
+      onPermissionRequest: () => ({ optionId: 'unoffered' }),
+    });
+    assert.equal(invalidDecision.text, 'APPROVED:cancelled');
     const recorded = (await fs.readFile(logFile, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(recorded.find((m) => m.id === 99).result, { outcome: { outcome: 'cancelled' } });
     const newCall = recorded.find((m) => m.method === 'session/new');
     assert.match(newCall.params._meta.antigravity.systemPrompt.append, /Conversation History Summary/);
   } finally {
@@ -619,16 +632,47 @@ process.stdin.on('data', (chunk) => {
   // HTTP + SSE E2E
   const prevBin = process.env.AGY_BOT_ACP_BIN;
   const prevArgs = process.env.AGY_BOT_ACP_ARGS;
-  process.env.AGY_BOT_ACP_BIN = mockAcpBin;
-  process.env.AGY_BOT_ACP_ARGS = '[]';
+  const prevAllowLocalWebhook = process.env.AGY_BOT_ALLOW_LOCAL_WEBHOOK;
+  process.env.AGY_BOT_ACP_BIN = process.execPath;
+  process.env.AGY_BOT_ACP_ARGS = JSON.stringify([mockAcpBin]);
+  process.env.AGY_BOT_ALLOW_LOCAL_WEBHOOK = '1';
 
-  const srv = await startServer({ port: 0, standalonePort: 0, dataDir, mockEngine: false });
+  const notifications = new EventTarget();
+  const pendingResponses = [];
+  const receiver = http.createServer(async (req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    pendingResponses.push(res);
+    notifications.dispatchEvent(new CustomEvent(payload.type, { detail: payload }));
+  });
+  await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    receiver.closeAllConnections();
+    return new Promise((resolve) => receiver.close(resolve));
+  });
+  function waitForNotification(type) {
+    return new Promise((resolve, reject) => {
+      const timeout = AbortSignal.timeout(5000);
+      timeout.addEventListener('abort', () => reject(timeout.reason), { once: true });
+      notifications.addEventListener(type, ({ detail }) => resolve(detail), { once: true, signal: timeout });
+    });
+  }
+
+  const srv = await startServer({ port: 0, standalonePort: 0, dataDir, mockEngine: false, permissionTtlMs: 1500 });
+  srv.db.setSetting('notifications', { webhookUrl: `http://127.0.0.1:${receiver.address().port}`, minRunMs: 0 });
   const baseUrl = `http://127.0.0.1:${srv.port}`;
   const sse = connectSseClient(baseUrl);
 
   try {
     await sse.connected;
 
+    const approvalPushed = waitForNotification('permission_request');
+    const completionPushed = waitForNotification('run_completed');
+    const failurePushed = waitForNotification('run_error');
+    // Keep rejection handlers attached while waiting for the corresponding SSE transitions.
+    Promise.all([approvalPushed, completionPushed, failurePushed]).catch(() => {});
     const p1 = await apiJson(baseUrl, '/api/threads/chief/messages', {
       method: 'POST',
       body: JSON.stringify({ text: 'Run git status', lang: 'en' }),
@@ -636,6 +680,15 @@ process.stdin.on('data', (chunk) => {
     assert.equal(p1.status, 202);
 
     const permEv = await sse.waitFor((e) => e.event === 'permission_request', 5000, 'permission_request');
+    assert.equal((await approvalPushed).status, 'waiting_permission');
+    const currentRun = (await apiJson(baseUrl, '/api/runs/recent')).body.runs.find((r) => r.runId === p1.body.runId);
+    assert.equal(currentRun.status, 'waiting_permission');
+    const invalidRes = await apiJson(baseUrl, `/api/permissions/${permEv.data.id}`, {
+      method: 'POST',
+      body: JSON.stringify({ optionId: 'unoffered' }),
+    });
+    assert.equal(invalidRes.status, 400);
+    assert.equal(srv.orchestrator.getPendingPermissions()[0].id, permEv.data.id);
     const approveRes = await apiJson(baseUrl, `/api/permissions/${encodeURIComponent(permEv.data.id)}`, {
       method: 'POST',
       body: JSON.stringify({ optionId: 'allow_once' }),
@@ -647,6 +700,9 @@ process.stdin.on('data', (chunk) => {
       5000,
       'ACP reply after approval'
     );
+    assert.equal((await completionPushed).status, 'completed');
+    assert.ok(pendingResponses.every((res) => !res.headersSent));
+    assert.deepEqual(srv.db.getSetting('acp_models'), [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }]);
 
     const p2 = await apiJson(baseUrl, '/api/threads/chief/messages', {
       method: 'POST',
@@ -665,7 +721,29 @@ process.stdin.on('data', (chunk) => {
       5000,
       'ACP cancelled status'
     );
+
+    for (const [prompt, expectedStatus] of [['let approval expire', 'done'], ['EXIT_AFTER_PERMISSION', 'error']]) {
+      const response = await apiJson(baseUrl, '/api/threads/chief/messages', {
+        method: 'POST', body: JSON.stringify({ text: prompt, lang: 'en' }),
+      });
+      const runId = response.body.runId;
+      const requested = await sse.waitFor((e) => e.event === 'permission_request' && e.data.runId === runId);
+      const resolved = await sse.waitFor((e) => e.event === 'permission_resolved' && e.data.id === requested.data.id);
+      assert.equal(requested.data.expiresAt - requested.data.createdAt, 1500);
+      assert.equal(resolved.data.cancelled, true);
+      if (expectedStatus === 'error') assert.ok(Date.now() < requested.data.expiresAt);
+      assert.equal(srv.orchestrator.getPendingPermissions().length, 0);
+      const lateApproval = await apiJson(baseUrl, `/api/permissions/${requested.data.id}`, {
+        method: 'POST', body: JSON.stringify({ optionId: 'allow_once' }),
+      });
+      assert.equal(lateApproval.status, 404);
+      await sse.waitFor((e) => e.event === 'run_status' && e.data.runId === runId && e.data.status === expectedStatus);
+      const recent = (await apiJson(baseUrl, '/api/runs/recent')).body.runs;
+      assert.equal(recent.find((r) => r.runId === runId).status, expectedStatus === 'done' ? 'completed' : expectedStatus);
+    }
+    assert.equal((await failurePushed).status, 'error');
   } finally {
+    for (const res of pendingResponses) res.end('ok');
     sse.close();
     await srv.close();
     await closeAcpClient();
@@ -673,11 +751,13 @@ process.stdin.on('data', (chunk) => {
     else process.env.AGY_BOT_ACP_BIN = prevBin;
     if (prevArgs === undefined) delete process.env.AGY_BOT_ACP_ARGS;
     else process.env.AGY_BOT_ACP_ARGS = prevArgs;
+    if (prevAllowLocalWebhook === undefined) delete process.env.AGY_BOT_ALLOW_LOCAL_WEBHOOK;
+    else process.env.AGY_BOT_ALLOW_LOCAL_WEBHOOK = prevAllowLocalWebhook;
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
 
-test('/api/media safely serves allowed images and blocks traversal/non-images', async () => {
+test('/api/media safely serves allowed images and blocks traversal/non-images', async (t) => {
   const dataDir = await createTempDir('agy-bot-media-');
   const tmpRoot = await createTempDir('agy-bot-img-');
   const pngPath = path.join(tmpRoot, 'sample.png');
@@ -693,6 +773,16 @@ test('/api/media safely serves allowed images and blocks traversal/non-images', 
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers.get('content-type'), 'image/png');
     assert.equal(okRes.headers.get('x-content-type-options'), 'nosniff');
+    await okRes.arrayBuffer();
+
+    const expectedLength = (await fs.stat(pngPath)).size;
+    const readFile = t.mock.method(fs, 'readFile');
+    const head = await fetch(`${baseUrl}/api/media?path=${encodeURIComponent(pngPath)}`, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(Number(head.headers.get('content-length')), expectedLength);
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+    assert.equal(readFile.mock.callCount(), 0);
+    readFile.mock.restore();
 
     const badRel = await fetch(`${baseUrl}/api/media?path=relative/sample.png`);
     assert.equal(badRel.status, 400);
@@ -701,11 +791,23 @@ test('/api/media safely serves allowed images and blocks traversal/non-images', 
     assert.equal(badExt.status, 403);
 
     const symlinkPath = path.join(tmpRoot, 'escape.png');
-    await fs.symlink('/etc/hosts', symlinkPath);
-    const badSymlink = await fetch(`${baseUrl}/api/media?path=${encodeURIComponent(symlinkPath)}`);
-    assert.equal(badSymlink.status, 403);
+    const hostsPath = process.platform === 'win32'
+      ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts')
+      : '/etc/hosts';
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(hostsPath, symlinkPath, 'file');
+      symlinkCreated = true;
+    } catch (err) {
+      if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+      t.diagnostic('Windows account cannot create file symlinks');
+    }
+    if (symlinkCreated) {
+      const badSymlink = await fetch(`${baseUrl}/api/media?path=${encodeURIComponent(symlinkPath)}`);
+      assert.equal(badSymlink.status, 403);
+    }
 
-    const missingOut = await fetch(`${baseUrl}/api/media?path=${encodeURIComponent('/etc/hosts.png')}`);
+    const missingOut = await fetch(`${baseUrl}/api/media?path=${encodeURIComponent(path.join(tmpRoot, 'missing.png'))}`);
     assert.equal(missingOut.status, 404);
   } finally {
     await srv.close();
