@@ -178,6 +178,7 @@
 html, body {
   width: 100%;
   height: 100%;
+  height: 100dvh;
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
@@ -2241,7 +2242,9 @@ a {
   }
 
   .chat-header {
-    padding: 0 10px;
+    padding: env(safe-area-inset-top) 10px 0;
+    height: calc(52px + env(safe-area-inset-top));
+    min-height: calc(52px + env(safe-area-inset-top));
     gap: 6px;
   }
 
@@ -2282,7 +2285,11 @@ a {
   }
 
   .composer-area {
-    padding: 8px 8px;
+    padding: 8px 8px max(8px, env(safe-area-inset-bottom));
+  }
+
+  .composer-input {
+    font-size: 16px;
   }
 
   .composer-bar {

@@ -120,15 +120,22 @@ Plugin code (`~/.gemini/config/plugins/agy-bot/`) and user data (`~/.gemini/anti
 3. Click **Save & Test Connection** to discover loaded chat models live.
 4. Switch any specialist bot's engine between **Official Antigravity ACP (Cloud)** and **Local OpenAI-Compatible API**.
 
-You can also override defaults via environment variables (`LOCAL_LLM_URL`, `LOCAL_LLM_API_KEY`, `AGY_BOT_ACP_BIN`, `AGY_BOT_STANDALONE_PORT`).
+You can also override defaults via environment variables (`LOCAL_LLM_URL`, `LOCAL_LLM_API_KEY`, `AGY_BOT_ACP_BIN`, `AGY_BOT_STANDALONE_PORT`, `AGY_BOT_ALLOWED_HOSTS`).
 
-## Optional: Accessing from iPhone via Tailscale
+## Remote & LAN PWA Access (iPhone & Laptop via Tailscale)
 
-Antigravity's built-in Remote Control does not load third-party Aux Pane plugins. To access the standalone workbench privately from your phone over your Tailnet without binding `0.0.0.0`:
+Antigravity's built-in Remote Control does not load third-party Aux Pane plugins. To use the host machine's Agy Bot cleanly from another laptop on your LAN or from your iPhone/laptop while away — using **one private HTTPS URL**, full PWA support, and zero `0.0.0.0` exposure:
 
-```bash
-tailscale serve --bg 8790
-```
+1. **Enable Tailscale Serve on port `8790`** on the host machine running Antigravity (using `--https=8790` avoids overwriting anything already served on port `443`):
+   ```bash
+   tailscale serve --bg --https=8790 http://127.0.0.1:8790
+   ```
+   Check the active HTTPS URL with `tailscale serve status`:
+   `https://<your-mac>.<tailnet>.ts.net:8790/`
+2. **Install as a standalone PWA**:
+   - **iPhone (Safari)**: Open `https://<your-mac>.<tailnet>.ts.net:8790/` while connected to your Tailnet, tap **Share -> Add to Home Screen**.
+   - **Laptop (Chrome / Edge / Safari)**: Open the same URL and click **Install Agy Bot** (or **Add to Dock**). On the same Wi-Fi, Tailscale automatically uses direct LAN peer-to-peer traffic over valid HTTPS.
+3. **Custom Reverse Proxies (Optional)**: Agy Bot automatically allows loopback-proxied `*.ts.net` `Host` headers with strict same-origin CSRF checks. If you use Cloudflare Tunnel (with Cloudflare Access) or a custom domain, pass comma-separated hosts via `AGY_BOT_ALLOWED_HOSTS` (e.g. `agy-bot.example.com`).
 
 ## Contributing Translations (`i18n.js`)
 

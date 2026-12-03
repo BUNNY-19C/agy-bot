@@ -38,6 +38,55 @@ const ASSETS_DIR = path.resolve(__dirname, '..', '..', 'assets');
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+const TAILSCALE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net(:\d+)?$/i;
+
+function isLoopbackRemoteAddress(remoteAddress) {
+  const addr = String(remoteAddress || '').trim();
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function parseAllowedHosts(raw) {
+  return String(raw || '')
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function matchesAllowedHostEntry(hostHeader, entry) {
+  const lowerHost = hostHeader.toLowerCase();
+  const hostnameOnly = lowerHost.startsWith('[')
+    ? lowerHost.replace(/\]:\d+$/, ']')
+    : lowerHost.replace(/:\d+$/, '');
+  if (entry.startsWith('*.')) {
+    const suffix = entry.slice(1);
+    return hostnameOnly.endsWith(suffix) && hostnameOnly.length > suffix.length;
+  }
+  return lowerHost === entry || hostnameOnly === entry;
+}
+
+function isAllowedHost(hostHeader, remoteAddress, allowedHosts) {
+  const cleanHost = String(hostHeader || '').trim();
+  if (!cleanHost) return false;
+  if (LOOPBACK_HOST_RE.test(cleanHost)) return true;
+  if (!isLoopbackRemoteAddress(remoteAddress)) return false;
+  if (TAILSCALE_HOST_RE.test(cleanHost)) return true;
+  return Array.isArray(allowedHosts) && allowedHosts.some((entry) => matchesAllowedHostEntry(cleanHost, entry));
+}
+
+function isAllowedOrigin(originHeader, hostHeader) {
+  const rawOrigin = String(originHeader || '').trim();
+  if (!rawOrigin) return true;
+  if (rawOrigin === 'null') return false;
+  try {
+    const originHost = new URL(rawOrigin).host.toLowerCase();
+    const cleanHost = String(hostHeader || '').trim().toLowerCase();
+    if (!originHost || !cleanHost) return false;
+    if (originHost === cleanHost) return true;
+    return LOOPBACK_HOST_RE.test(originHost) && LOOPBACK_HOST_RE.test(cleanHost);
+  } catch {
+    return false;
+  }
+}
 
 const ALLOWED_IMAGE_MIME = new Map([
   ['.png', 'image/png'],
@@ -135,12 +184,17 @@ async function resolveSafeRoots() {
 const STATIC_ROUTES = new Map([
   ['/', { file: path.join(WEB_DIR, 'index.html'), type: 'text/html; charset=utf-8' }],
   ['/index.html', { file: path.join(WEB_DIR, 'index.html'), type: 'text/html; charset=utf-8' }],
+  ['/manifest.webmanifest', { file: path.join(WEB_DIR, 'manifest.webmanifest'), type: 'application/manifest+json; charset=utf-8' }],
   ['/styles.css', { file: path.join(WEB_DIR, 'styles.css'), type: 'text/css; charset=utf-8' }],
   ['/i18n.js', { file: path.join(WEB_DIR, 'i18n.js'), type: 'application/javascript; charset=utf-8' }],
   ['/app.js', { file: path.join(WEB_DIR, 'app.js'), type: 'application/javascript; charset=utf-8' }],
   ['/logo.svg', { file: path.join(ASSETS_DIR, 'logo.svg'), type: 'image/svg+xml' }],
   ['/favicon.svg', { file: path.join(ASSETS_DIR, 'logo.svg'), type: 'image/svg+xml' }],
   ['/favicon.ico', { file: path.join(ASSETS_DIR, 'logo.svg'), type: 'image/svg+xml' }],
+  ['/icon-180.png', { file: path.join(ASSETS_DIR, 'icon-180.png'), type: 'image/png' }],
+  ['/icon-192.png', { file: path.join(ASSETS_DIR, 'icon-192.png'), type: 'image/png' }],
+  ['/icon-512.png', { file: path.join(ASSETS_DIR, 'icon-512.png'), type: 'image/png' }],
+  ['/apple-touch-icon.png', { file: path.join(ASSETS_DIR, 'icon-180.png'), type: 'image/png' }],
 ]);
 
 const BOT_PALETTES = [
@@ -251,6 +305,7 @@ export async function startServer(opts = {}) {
   const host = opts.host || '127.0.0.1';
   const startedAt = new Date().toISOString();
   const onRestart = typeof opts.onRestart === 'function' ? opts.onRestart : null;
+  const allowedHosts = parseAllowedHosts(opts.allowedHosts ?? process.env.AGY_BOT_ALLOWED_HOSTS);
   const dataDir = opts.dataDir || resolveDataDir();
   const AVATARS_DIR = path.join(dataDir, 'avatars');
   const UPLOADS_DIR = path.join(dataDir, 'uploads');
@@ -352,8 +407,12 @@ export async function startServer(opts = {}) {
 
     if (pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD') {
       const hostHeader = String(req.headers.host || '');
-      if (!LOOPBACK_HOST_RE.test(hostHeader)) {
+      if (!isAllowedHost(hostHeader, req.socket?.remoteAddress, allowedHosts)) {
         sendJson(res, 403, { error: 'Forbidden non-loopback Host header' });
+        return;
+      }
+      if (!isAllowedOrigin(req.headers.origin, hostHeader)) {
+        sendJson(res, 403, { error: 'Forbidden cross-origin request' });
         return;
       }
     }

@@ -2,13 +2,23 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Agy Bot</title>
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Agy Bot" />
+  <meta name="theme-color" content="#0E1621" id="theme-color-meta" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png" />
   <link rel="icon" type="image/svg+xml" href="./logo.svg" />
   <script>
     try {
       var savedTheme = window.localStorage && window.localStorage.getItem('agy_bot_theme');
-      document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
+      var initialTheme = savedTheme === 'light' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = initialTheme;
+      var themeMeta = document.getElementById('theme-color-meta');
+      if (themeMeta) themeMeta.setAttribute('content', initialTheme === 'light' ? '#FFFFFF' : '#0E1621');
     } catch (e) {
       document.documentElement.dataset.theme = 'dark';
     }

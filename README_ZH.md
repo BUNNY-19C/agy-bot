@@ -120,15 +120,21 @@ agy plugin validate ~/.gemini/config/plugins/agy-bot --strict
 3. 点击 **保存并测试连通** 自动探测已加载的本地对话模型。
 4. 随后可为任意专员单独切换引擎（官方 ACP 云端 vs 本机 OpenAI 兼容端点）。
 
-也支持环境变量覆盖：`LOCAL_LLM_URL`、`LOCAL_LLM_API_KEY`、`AGY_BOT_ACP_BIN`、`AGY_BOT_STANDALONE_PORT`。
+也支持环境变量覆盖：`LOCAL_LLM_URL`、`LOCAL_LLM_API_KEY`、`AGY_BOT_ACP_BIN`、`AGY_BOT_STANDALONE_PORT`、`AGY_BOT_ALLOWED_HOSTS`。
 
-## 进阶：通过 Tailscale 从 iPhone 私有访问（TODO / 可选）
+## 进阶：局域网 & 外出从 iPhone / 笔记本访问（Tailscale + PWA）
 
-实测 Antigravity 自带 Remote Control 暂不支持加载第三方 Aux Pane 插件。若需在外出时从手机安全访问本机独立大窗（无需暴露 `0.0.0.0`），可通过 Tailscale 私有内网直连：
+实测 Antigravity 自带 Remote Control 暂不支持加载第三方 Aux Pane 插件。若你在家里台式机/Mac Studio 长开 Antigravity，想在**同局域网的笔记本**或**外出时的 iPhone / 笔记本**上用**同一个私有 HTTPS 地址**流畅操作（支持独立 PWA 应用窗口、剪贴板粘贴截图，且绝不监听 `0.0.0.0`）：
 
-```bash
-tailscale serve --bg 8790
-```
+1. **在宿主 Mac 上开启独立 `8790` HTTPS 反代**（显式指定 `--https=8790` 可避免覆盖 443 端口上已有的其他服务）：
+   ```bash
+   tailscale serve --bg --https=8790 http://127.0.0.1:8790
+   ```
+   执行 `tailscale serve status` 查看你的私有地址：`https://<your-mac>.<tailnet>.ts.net:8790/`。
+2. **安装为独立 PWA 应用**：
+   - **iPhone（Safari）**：连接 Tailnet 后打开 `https://<your-mac>.<tailnet>.ts.net:8790/`，点底部**分享 -> 添加到主屏幕**（已适配刘海屏/底部安全区与防自动放大）。
+   - **笔记本（Chrome / Edge / Safari）**：打开同一地址，点击地址栏**安装 Agy Bot**（或**添加到程序坞**）。同局域网下 Tailscale 会自动走 P2P 内网直连，出门自动无缝切回远程穿透。
+3. **自定义反代域名（可选）**：后端默认对本机回环转发过来的 `*.ts.net` 自动放行并启用同源 CSRF 校验；若改用 Cloudflare Tunnel（务必套一层 Access 鉴权）或自建域名，可通过环境变量 `AGY_BOT_ALLOWED_HOSTS=bot.example.com` 放行。
 
 ## 参与多语言贡献（`i18n.js`）
 

@@ -159,7 +159,19 @@ test('Fresh install seeds ONLY Chief, normalizes engines, serves static assets, 
     assert.equal(health.body.mockEngine, true);
     assert.equal(health.body.uiTheme, 'dark');
 
-    for (const staticPath of ['/', '/styles.css', '/i18n.js', '/app.js', '/logo.svg', '/favicon.ico']) {
+    for (const staticPath of [
+      '/',
+      '/manifest.webmanifest',
+      '/styles.css',
+      '/i18n.js',
+      '/app.js',
+      '/logo.svg',
+      '/favicon.ico',
+      '/icon-180.png',
+      '/icon-192.png',
+      '/icon-512.png',
+      '/apple-touch-icon.png',
+    ]) {
       const res = await fetch(`${baseUrl}${staticPath}`);
       assert.equal(res.status, 200, `Expected 200 for ${staticPath}`);
       assert.equal(res.headers.get('cache-control'), 'no-store');
@@ -175,31 +187,47 @@ test('Fresh install seeds ONLY Chief, normalizes engines, serves static assets, 
     assert.equal(boot.body.messagesByThread.chief.length, 1);
     assert.equal(boot.body.messagesByThread.chief[0].id, 'seed_chief_welcome');
 
-    // Loopback Host header guard on mutating /api/ requests
-    const badHostRes = await new Promise((resolve, reject) => {
-      const parsed = new URL('/api/settings/lang', baseUrl);
-      const req = http.request(
-        {
-          hostname: '127.0.0.1',
-          port: parsed.port,
-          path: parsed.pathname,
-          method: 'POST',
-          headers: {
-            Host: 'evil.example.com',
-            'Content-Type': 'application/json',
-            'Content-Length': 13,
+    const postWithHeaders = (headers, payload = '{"lang":"zh"}') =>
+      new Promise((resolve, reject) => {
+        const parsed = new URL('/api/settings/lang', baseUrl);
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: parsed.port,
+            path: parsed.pathname,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+              ...headers,
+            },
           },
-        },
-        (res) => {
-          res.resume();
-          resolve(res.statusCode);
-        }
-      );
-      req.on('error', reject);
-      req.write('{"lang":"zh"}');
-      req.end();
-    });
-    assert.equal(badHostRes, 403);
+          (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          }
+        );
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+      });
+
+    // Loopback Host header & Tailscale/Origin CSRF guard on mutating /api/ requests
+    assert.equal(await postWithHeaders({ Host: 'evil.example.com' }), 403);
+    assert.equal(
+      await postWithHeaders({
+        Host: 'mac-studio.tail1234.ts.net:8790',
+        Origin: 'https://mac-studio.tail1234.ts.net:8790',
+      }),
+      200
+    );
+    assert.equal(
+      await postWithHeaders({
+        Host: 'mac-studio.tail1234.ts.net:8790',
+        Origin: 'https://evil.example.com',
+      }),
+      403
+    );
   } finally {
     await srv.close();
     await fs.rm(dataDir, { recursive: true, force: true });

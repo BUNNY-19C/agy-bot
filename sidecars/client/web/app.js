@@ -906,6 +906,9 @@
     if (document.documentElement) {
       document.documentElement.dataset.theme = theme;
     }
+    document
+      .getElementById('theme-color-meta')
+      ?.setAttribute('content', theme === 'light' ? '#FFFFFF' : '#0E1621');
     if (persistLocal) {
       try {
         window.localStorage?.setItem(THEME_STORAGE_KEY, theme);
@@ -1017,7 +1020,17 @@
     sseStatusTextEl.textContent =
       state.sseConnected || state.backendReachable || !state.bootstrapped ? '' : t('reconnecting');
 
+    let showStandaloneLink = false;
     if (state.standaloneUrl) {
+      try {
+        const isLoopbackPage = /^(127\.0\.0\.1|localhost|\[::1\])$/i.test(window.location.hostname || '');
+        const targetOrigin = new URL(state.standaloneUrl).origin;
+        showStandaloneLink = isLoopbackPage && window.location.origin !== targetOrigin;
+      } catch {
+        showStandaloneLink = false;
+      }
+    }
+    if (showStandaloneLink) {
       standaloneLinkEl.href = state.standaloneUrl;
       standaloneLinkEl.classList.remove('hidden');
     } else {
