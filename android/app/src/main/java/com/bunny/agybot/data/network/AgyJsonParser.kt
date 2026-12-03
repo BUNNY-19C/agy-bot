@@ -3,9 +3,13 @@ package com.bunny.agybot.data.network
 import com.bunny.agybot.data.model.AcpModelOption
 import com.bunny.agybot.data.model.BootstrapData
 import com.bunny.agybot.data.model.ChatMessage
+import com.bunny.agybot.data.model.Conversation
+import com.bunny.agybot.data.model.DeleteConversationResult
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.data.model.MessageAttachment
 import com.bunny.agybot.data.model.MessageMeta
+import com.bunny.agybot.data.model.MessagePage
+import com.bunny.agybot.data.model.NotificationSettings
 import com.bunny.agybot.data.model.PermissionOption
 import com.bunny.agybot.data.model.PermissionRequest
 import com.bunny.agybot.data.model.PermissionToolCall
@@ -33,6 +37,15 @@ object AgyJsonParser {
 
     fun parseBootstrap(raw: String): BootstrapData = parseBootstrap(readObject(raw) ?: emptyObject)
 
+    fun parseBootstrapV2(raw: String): BootstrapData = parseBootstrapV2(readObject(raw) ?: emptyObject)
+
+    internal fun parseBootstrapV2(payload: JsonObject): BootstrapData = parseBootstrap(payload).copy(
+        conversations = parseConversations(payload["conversations"]),
+        latestEventId = payload.string("latestEventId")?.takeIf(String::isNotBlank),
+        notifications = parseNotificationSettings(payload["notifications"]),
+        isV2 = true,
+    )
+
     internal fun parseBootstrap(payload: JsonObject): BootstrapData {
         val messages = (payload["messagesByThread"] as? JsonObject).orEmpty()
             .mapValues { (threadId, items) -> parseMessages(items, threadId) }
@@ -59,11 +72,71 @@ object AgyJsonParser {
         )
     }
 
+    fun parseConversation(element: JsonElement?): Conversation? {
+        val obj = element as? JsonObject ?: return null
+        val id = obj.text("id").takeIf(String::isNotBlank) ?: return null
+        val entityId = obj.text("entityId").takeIf(String::isNotBlank) ?: return null
+        return Conversation(
+            id = id,
+            entityId = entityId,
+            title = obj.text("title"),
+            titleSource = obj.text("titleSource", "default"),
+            pinned = obj.bool("pinned"),
+            unread = obj.string("unread")?.toIntOrNull() ?: 0,
+            lastTime = obj.text("lastTime"),
+            lastPreview = obj.text("lastPreview"),
+            lastActivityAt = obj.text("lastActivityAt"),
+            revision = obj.string("revision")?.toIntOrNull() ?: 1,
+            isDefault = obj.bool("isDefault"),
+            createdAt = obj.text("createdAt"),
+            updatedAt = obj.text("updatedAt"),
+        )
+    }
+
+    fun parseConversations(element: JsonElement?): List<Conversation> =
+        element.items().mapNotNull(::parseConversation)
+
+    fun parseNotificationSettings(element: JsonElement?): NotificationSettings? {
+        val obj = element as? JsonObject ?: return null
+        return NotificationSettings(
+            ntfyUrl = obj.text("ntfyUrl"),
+            barkUrl = obj.text("barkUrl"),
+            webhookUrl = obj.text("webhookUrl"),
+            ntfyToken = obj.text("ntfyToken"),
+            webhookSecret = obj.text("webhookSecret"),
+            minRunMs = obj.long("minRunMs")?.takeIf { it >= 0 } ?: 8000L,
+        )
+    }
+
+    fun parseMessagePage(raw: String, fallbackConversationId: String): MessagePage =
+        parseMessagePage(readObject(raw) ?: emptyObject, fallbackConversationId)
+
+    internal fun parseMessagePage(payload: JsonObject, fallbackConversationId: String): MessagePage {
+        val id = payload.text("conversationId").ifBlank { payload.text("threadId") }
+            .ifBlank { fallbackConversationId }
+        return MessagePage(
+            conversationId = id,
+            messages = parseMessages(payload["messages"], id),
+            nextCursor = payload.string("nextCursor")?.takeIf(String::isNotBlank),
+            hasMore = payload.bool("hasMore"),
+        )
+    }
+
+    fun parseDeleteConversationResult(raw: String, fallbackId: String): DeleteConversationResult =
+        parseDeleteConversationResult(readObject(raw) ?: emptyObject, fallbackId)
+
+    internal fun parseDeleteConversationResult(payload: JsonObject, fallbackId: String): DeleteConversationResult =
+        DeleteConversationResult(
+            deletedId = payload.text("id").ifBlank { fallbackId },
+            replacementConversation = parseConversation(payload["replacementConversation"]),
+        )
+
     fun parseSseEvent(type: String?, raw: String): AgySseEvent? {
         when (type) {
             "ready" -> return AgySseEvent.Ready
             "ping" -> return AgySseEvent.Ping
             "superseded" -> return AgySseEvent.Superseded(readObject(raw)?.string("reason"))
+            "resync_required" -> return AgySseEvent.ResyncRequired(readObject(raw)?.text("reason").orEmpty())
         }
         val payload = readObject(raw) ?: return null
         return when (type) {
@@ -72,6 +145,19 @@ object AgyJsonParser {
             "message_added" -> eventMessage(payload)?.let { AgySseEvent.MessageAdded(it.threadId, it) }
             "message_updated" -> eventMessage(payload)?.let { AgySseEvent.MessageUpdated(it.threadId, it) }
             "entity_updated" -> parseEntity(payload["entity"])?.let { AgySseEvent.EntityUpdated(it) }
+            "conversation_created" -> parseConversation(payload["conversation"])
+                ?.let { AgySseEvent.ConversationCreated(it) }
+            "conversation_updated" -> parseConversation(payload["conversation"])
+                ?.let { AgySseEvent.ConversationUpdated(it) }
+            "conversation_deleted" -> payload.string("id")?.takeIf(String::isNotBlank)?.let { id ->
+                AgySseEvent.ConversationDeleted(
+                    id = id,
+                    entityId = payload.string("entityId"),
+                    replacementConversation = parseConversation(payload["replacementConversation"]),
+                )
+            }
+            "notification_settings_updated" -> parseNotificationSettings(payload["settings"] ?: payload)
+                ?.let { AgySseEvent.NotificationSettingsUpdated(it) }
             "bot_created" -> responseEntity(payload)?.let { AgySseEvent.BotCreated(it) }
             "bot_deleted" -> (payload.string("botId") ?: payload.string("id"))
                 ?.takeIf(String::isNotBlank)?.let { AgySseEvent.BotDeleted(it) }

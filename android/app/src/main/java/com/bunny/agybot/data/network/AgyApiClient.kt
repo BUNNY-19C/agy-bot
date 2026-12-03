@@ -2,13 +2,19 @@ package com.bunny.agybot.data.network
 
 import com.bunny.agybot.data.model.BootstrapData
 import com.bunny.agybot.data.model.ChatMessage
+import com.bunny.agybot.data.model.Conversation
+import com.bunny.agybot.data.model.DeleteConversationResult
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.data.model.HealthResult
 import com.bunny.agybot.data.model.MessageAttachment
+import com.bunny.agybot.data.model.MessagePage
+import com.bunny.agybot.data.model.NotificationSettings
 import com.bunny.agybot.data.model.ServerConfig
+import com.bunny.agybot.data.model.toDefaultConversation
 import com.bunny.agybot.data.network.AgyJsonParser.bool
 import com.bunny.agybot.data.network.AgyJsonParser.string
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -33,6 +39,7 @@ import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -44,7 +51,10 @@ import okhttp3.sse.EventSources
 private val explicitScheme = Regex("^[a-z][a-z0-9+.-]*://", RegexOption.IGNORE_CASE)
 private val ipv4 = Regex("""(?:\d{1,3}\.){3}\d{1,3}""")
 private val jsonType = "application/json; charset=utf-8".toMediaType()
+private val binaryType = "application/octet-stream".toMediaType()
 private val emptyPayload = JsonObject(emptyMap())
+
+private class HttpStatusException(val code: Int, message: String) : IOException(message)
 
 fun normalizeBaseUrl(raw: String): String {
     val clean = raw.trim().trimEnd('/')
@@ -102,6 +112,7 @@ data class SendMessageResult(
     val runId: String?,
     val userMessage: ChatMessage?,
     val cleared: Boolean,
+    val conversation: Conversation? = null,
 )
 
 class AgyApiClient(
@@ -130,7 +141,62 @@ class AgyApiClient(
     }
 
     suspend fun fetchBootstrap(config: ServerConfig): BootstrapData = withContext(Dispatchers.Default) {
-        AgyJsonParser.parseBootstrap(request(config, "bootstrap"))
+        withLegacyFallback(
+            preferred = { AgyJsonParser.parseBootstrapV2(request(config, "v2", "bootstrap")) },
+            legacy = {
+                val snapshot = AgyJsonParser.parseBootstrap(request(config, "bootstrap"))
+                snapshot.copy(conversations = snapshot.entities.map { it.toDefaultConversation() })
+            },
+        )
+    }
+
+    suspend fun fetchConversations(
+        config: ServerConfig,
+        entityId: String? = null,
+        query: String? = null,
+        limit: Int = 100,
+    ): List<Conversation> = AgyJsonParser.parseConversations(
+        request(
+            config, "v2", "conversations",
+            query = mapOf("entityId" to entityId, "q" to query, "limit" to limit.toString()),
+        )["conversations"]
+    )
+
+    suspend fun createConversation(config: ServerConfig, entityId: String, title: String? = null): Conversation =
+        requireConversation(request(config, "v2", "conversations", method = "POST", payload = buildJsonObject {
+            put("entityId", entityId)
+            title?.let { put("title", it) }
+        }))
+
+    suspend fun updateConversation(
+        config: ServerConfig,
+        conversationId: String,
+        title: String? = null,
+        pinned: Boolean? = null,
+    ): Conversation = requireConversation(
+        request(config, "v2", "conversations", conversationId, method = "PATCH", payload = buildJsonObject {
+            title?.let { put("title", it) }
+            pinned?.let { put("pinned", it) }
+        })
+    )
+
+    suspend fun deleteConversation(config: ServerConfig, conversationId: String): DeleteConversationResult =
+        AgyJsonParser.parseDeleteConversationResult(
+            request(config, "v2", "conversations", conversationId, method = "DELETE"), conversationId,
+        )
+
+    suspend fun fetchConversationMessages(
+        config: ServerConfig,
+        conversationId: String,
+        limit: Int = 50,
+        before: String? = null,
+    ): MessagePage {
+        val query = mapOf("limit" to limit.toString(), "before" to before)
+        val response = withLegacyFallback(
+            preferred = { request(config, "v2", "conversations", conversationId, "messages", query = query) },
+            legacy = { request(config, "threads", conversationId, "messages", query = query) },
+        )
+        return AgyJsonParser.parseMessagePage(response, conversationId)
     }
 
     suspend fun fetchThreadMessages(config: ServerConfig, threadId: String): List<ChatMessage> =
@@ -142,19 +208,50 @@ class AgyApiClient(
         text: String,
         attachments: List<MessageAttachment> = emptyList(),
         clientMsgId: String = UUID.randomUUID().toString(),
+    ): SendMessageResult = parseSendResult(
+        request(
+            config, "threads", threadId, "messages", method = "POST",
+            payload = messagePayload(text, attachments, clientMsgId, config.language),
+        ),
+        threadId,
+    )
+
+    suspend fun sendConversationMessage(
+        config: ServerConfig,
+        conversationId: String,
+        text: String,
+        attachments: List<MessageAttachment>,
+        clientMsgId: String = UUID.randomUUID().toString(),
+        lang: String = config.language,
     ): SendMessageResult {
-        val response = request(config, "threads", threadId, "messages", method = "POST", payload = buildJsonObject {
-            put("text", text)
-            put("lang", config.language)
-            put("clientMsgId", clientMsgId)
-            put("attachments", Json.encodeToJsonElement(attachments))
-        })
-        return SendMessageResult(
-            runId = response.string("runId"),
-            userMessage = AgyJsonParser.parseMessage(response["userMessage"], threadId),
-            cleared = response.bool("cleared"),
+        val payload = messagePayload(text, attachments, clientMsgId, lang)
+        val response = withLegacyFallback(
+            preferred = {
+                request(config, "v2", "conversations", conversationId, "messages", method = "POST", payload = payload)
+            },
+            legacy = { request(config, "threads", conversationId, "messages", method = "POST", payload = payload) },
         )
+        return parseSendResult(response, conversationId)
     }
+
+    private fun messagePayload(
+        text: String,
+        attachments: List<MessageAttachment>,
+        clientMsgId: String,
+        lang: String,
+    ): JsonObject = buildJsonObject {
+        put("text", text)
+        put("lang", lang)
+        put("clientMsgId", clientMsgId)
+        put("attachments", Json.encodeToJsonElement(attachments))
+    }
+
+    private fun parseSendResult(response: JsonObject, threadId: String) = SendMessageResult(
+        runId = response.string("runId"),
+        userMessage = AgyJsonParser.parseMessage(response["userMessage"], threadId),
+        cleared = response.bool("cleared"),
+        conversation = AgyJsonParser.parseConversation(response["conversation"]),
+    )
 
     suspend fun uploadAttachment(
         config: ServerConfig,
@@ -162,11 +259,25 @@ class AgyApiClient(
         mimeType: String,
         bytes: ByteArray,
     ): MessageAttachment = withContext(Dispatchers.Default) {
-        val response = request(config, "uploads", method = "POST", payload = buildJsonObject {
-            put("name", name)
-            put("mimeType", mimeType)
-            put("dataBase64", Base64.getEncoder().encodeToString(bytes))
-        })
+        val response = withLegacyFallback(
+            preferred = {
+                val url = endpoint(config, "uploads", "raw").build()
+                val encodedName = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+                val body = bytes.toRequestBody(mimeType.toMediaTypeOrNull() ?: binaryType)
+                val request = requestBuilder(config, url, "application/json")
+                    .header("X-File-Name", encodedName)
+                    .post(body)
+                    .build()
+                executeJson(request)
+            },
+            legacy = {
+                request(config, "uploads", method = "POST", payload = buildJsonObject {
+                    put("name", name)
+                    put("mimeType", mimeType)
+                    put("dataBase64", Base64.getEncoder().encodeToString(bytes))
+                })
+            },
+        )
         AgyJsonParser.parseAttachment(response["attachment"])
             ?: throw IOException("Server returned an invalid attachment")
     }
@@ -176,6 +287,33 @@ class AgyApiClient(
 
     suspend fun clearThread(config: ServerConfig, threadId: String): Entity? =
         AgyJsonParser.responseEntity(request(config, "threads", threadId, "clear", method = "POST"))
+
+    suspend fun markConversationRead(config: ServerConfig, conversationId: String): Conversation =
+        requireConversation(request(config, "v2", "conversations", conversationId, "read", method = "POST"))
+
+    suspend fun clearConversation(config: ServerConfig, conversationId: String): Conversation =
+        requireConversation(request(config, "v2", "conversations", conversationId, "clear", method = "POST"))
+
+    suspend fun resetConversation(config: ServerConfig, conversationId: String): Conversation =
+        requireConversation(request(config, "v2", "conversations", conversationId, "reset", method = "POST"))
+
+    suspend fun fetchNotificationSettings(config: ServerConfig): NotificationSettings =
+        requireNotificationSettings(request(config, "settings", "notifications"))
+
+    suspend fun updateNotificationSettings(
+        config: ServerConfig,
+        ntfyUrl: String? = null,
+        barkUrl: String? = null,
+        webhookUrl: String? = null,
+        minRunMs: Long? = null,
+    ): NotificationSettings = requireNotificationSettings(
+        request(config, "settings", "notifications", method = "PATCH", payload = buildJsonObject {
+            ntfyUrl?.let { put("ntfyUrl", it) }
+            barkUrl?.let { put("barkUrl", it) }
+            webhookUrl?.let { put("webhookUrl", it) }
+            minRunMs?.let { put("minRunMs", it) }
+        })
+    )
 
     suspend fun resolvePermission(config: ServerConfig, permId: String, optionId: String?, cancelled: Boolean) {
         request(config, "permissions", permId, method = "POST", payload = buildJsonObject {
@@ -207,9 +345,15 @@ class AgyApiClient(
     suspend fun resetBotSession(config: ServerConfig, botId: String): Entity =
         requireEntity(request(config, "bots", botId, "reset", method = "POST"))
 
-    fun observeEvents(config: ServerConfig, clientId: String): Flow<AgySseEvent> = callbackFlow {
+    fun observeEvents(
+        config: ServerConfig,
+        clientId: String,
+        lastEventId: String? = null,
+    ): Flow<AgySseEvent> = callbackFlow {
         val url = endpoint(config, "events").addQueryParameter("clientId", clientId).build()
-        val request = requestBuilder(config, url, "text/event-stream").build()
+        val request = requestBuilder(config, url, "text/event-stream").apply {
+            if (!lastEventId.isNullOrBlank()) header("Last-Event-ID", lastEventId)
+        }.build()
 
         fun publish(event: AgySseEvent) {
             val result = trySend(event)
@@ -222,8 +366,9 @@ class AgyApiClient(
             }
 
             override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
-                val event = AgyJsonParser.parseSseEvent(type, data) ?: return
-                publish(event)
+                val event = AgyJsonParser.parseSseEvent(type, data)
+                if (!id.isNullOrBlank()) publish(AgySseEvent.WithEventId(id, event))
+                else if (event != null) publish(event)
                 if (event is AgySseEvent.Superseded) close()
             }
 
@@ -248,6 +393,20 @@ class AgyApiClient(
     private fun requireEntity(payload: JsonObject): Entity =
         AgyJsonParser.responseEntity(payload) ?: throw IOException("Server returned an invalid bot")
 
+    private fun requireConversation(payload: JsonObject): Conversation =
+        AgyJsonParser.parseConversation(payload["conversation"]) ?: throw IOException("Server returned an invalid conversation")
+
+    private fun requireNotificationSettings(payload: JsonObject): NotificationSettings =
+        AgyJsonParser.parseNotificationSettings(payload) ?: throw IOException("Server returned invalid notification settings")
+
+    private suspend fun <T> withLegacyFallback(preferred: suspend () -> T, legacy: suspend () -> T): T =
+        try {
+            preferred()
+        } catch (e: HttpStatusException) {
+            if (e.code != 404) throw e
+            legacy()
+        }
+
     private fun endpoint(config: ServerConfig, vararg segments: String): HttpUrl.Builder =
         baseHttpUrl(config.serverUrl)?.apiUrl(*segments) ?: throw IOException("Invalid HTTP or HTTPS server URL")
 
@@ -262,12 +421,17 @@ class AgyApiClient(
         vararg segments: String,
         method: String = "GET",
         payload: JsonObject = emptyPayload,
+        query: Map<String, String?> = emptyMap(),
     ): JsonObject {
         val body = if (method == "POST" || method == "PATCH") payload.toString().toRequestBody(jsonType) else null
-        val request = requestBuilder(config, endpoint(config, *segments).build(), "application/json")
-            .method(method, body)
-            .build()
-        return suspendCancellableCoroutine { continuation ->
+        val url = endpoint(config, *segments).apply {
+            query.forEach { (key, value) -> if (value != null) addQueryParameter(key, value) }
+        }.build()
+        return executeJson(requestBuilder(config, url, "application/json").method(method, body).build())
+    }
+
+    private suspend fun executeJson(request: Request): JsonObject =
+        suspendCancellableCoroutine { continuation ->
             val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -279,7 +443,9 @@ class AgyApiClient(
                     try {
                         val result = response.use {
                             val json = AgyJsonParser.readObject(it.body?.string().orEmpty())
-                            if (!it.isSuccessful) throw IOException(json?.string("error") ?: "HTTP " + it.code)
+                            if (!it.isSuccessful) {
+                                throw HttpStatusException(it.code, json?.string("error") ?: "HTTP " + it.code)
+                            }
                             json ?: throw IOException("Server returned invalid JSON")
                         }
                         continuation.resume(result)
@@ -289,5 +455,4 @@ class AgyApiClient(
                 }
             })
         }
-    }
 }

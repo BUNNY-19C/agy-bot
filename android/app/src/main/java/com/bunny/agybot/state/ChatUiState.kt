@@ -3,9 +3,11 @@ package com.bunny.agybot.state
 import com.bunny.agybot.data.model.AcpModelOption
 import com.bunny.agybot.data.model.ChatMessage
 import com.bunny.agybot.data.model.ConnectionStatus
+import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.data.model.HealthResult
 import com.bunny.agybot.data.model.MessageAttachment
+import com.bunny.agybot.data.model.NotificationSettings
 import com.bunny.agybot.data.model.PermissionRequest
 import com.bunny.agybot.data.model.RunStatusEvent
 import com.bunny.agybot.data.model.ServerConfig
@@ -29,10 +31,28 @@ data class ChatUiState(
     val healthCheckResult: HealthResult? = null,
     val isTestingConnection: Boolean = false,
     val snackbarMessage: String? = null,
+    val conversations: List<Conversation> = emptyList(),
+    val activeConversationId: String = activeThreadId,
+    val loadedConversations: Set<String> = emptySet(),
+    val hasMoreByConversation: Map<String, Boolean> = emptyMap(),
+    val nextCursorByConversation: Map<String, String?> = emptyMap(),
+    val isLoadingMessages: Boolean = false,
+    val isLoadingMoreMessages: Boolean = false,
+    val notificationSettings: NotificationSettings? = null,
+    val isSavingNotifications: Boolean = false,
 ) {
-    val activeEntity: Entity? get() = entities.firstOrNull { it.id == activeThreadId }
-    val activeMessages: List<ChatMessage> get() = messagesByThread[activeThreadId].orEmpty()
-    val activeRun: RunStatusEvent? get() = activeRunsByThread[activeThreadId]
-    val activePermissions: List<PermissionRequest> get() = pendingPermissions.filter { it.threadId == activeThreadId }
-    val totalOtherUnread: Int get() = entities.sumOf { if (it.id == activeThreadId) 0 else it.unread }
+    val activeConversation: Conversation? get() = conversations.firstOrNull { it.id == activeConversationId }
+    val activeEntity: Entity? get() = activeConversation?.entityId?.let { id -> entities.firstOrNull { it.id == id } }
+        ?: entities.firstOrNull { it.id == activeThreadId }
+        ?: entities.firstOrNull()
+    val activeMessages: List<ChatMessage> get() = messagesByThread[activeConversationId].orEmpty()
+    val activeRun: RunStatusEvent? get() = activeRunsByThread[activeConversationId]
+    val activePermissions: List<PermissionRequest> get() = pendingPermissions.filter { it.threadId == activeConversationId }
+    val canLoadMoreMessages: Boolean get() = hasMoreByConversation[activeConversationId] == true &&
+        !nextCursorByConversation[activeConversationId].isNullOrBlank()
+    val totalOtherUnread: Int get() = if (conversations.isEmpty()) {
+        entities.sumOf { if (it.id == activeConversationId) 0 else it.unread }
+    } else {
+        conversations.sumOf { if (it.id == activeConversationId) 0 else it.unread }
+    }
 }

@@ -31,10 +31,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.South
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bunny.agybot.data.model.ConnectionStatus
+import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.state.ChatViewModel
 import com.bunny.agybot.ui.components.AgyDrawerContent
@@ -73,6 +76,7 @@ import com.bunny.agybot.ui.components.ImageLightboxDialog
 import com.bunny.agybot.ui.components.LiveRunStreamCard
 import com.bunny.agybot.ui.components.ModelAndThreadSheet
 import com.bunny.agybot.ui.components.PermissionApprovalCard
+import com.bunny.agybot.ui.components.RenameConversationDialog
 import com.bunny.agybot.ui.components.ServerSettingsSheet
 import com.bunny.agybot.ui.components.UserMessageRow
 import com.bunny.agybot.ui.components.shortModelLabel
@@ -105,9 +109,9 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
     var showModelSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showCreateBotDialog by remember { mutableStateOf(false) }
+    var renamingConversation by remember { mutableStateOf<Conversation?>(null) }
     var lightboxUrl by remember { mutableStateOf<String?>(null) }
 
-    // Snackbar delivery
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
         if (!msg.isNullOrBlank()) {
@@ -116,7 +120,6 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
         }
     }
 
-    // Read picked Uri off main thread and attach
     fun handlePickedUri(uri: Uri?) {
         if (uri == null) return
         scope.launch {
@@ -139,9 +142,9 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
     val messages = uiState.activeMessages
     val activeRun = uiState.activeRun
     val activeEntity = uiState.activeEntity
+    val activeConversation = uiState.activeConversation
     val entitiesById = remember(uiState.entities) { uiState.entities.associateBy { it.id } }
 
-    // Auto-scroll when new messages arrive or streaming updates near bottom
     val isNearBottom by remember {
         derivedStateOf {
             val layout = listState.layoutInfo
@@ -150,10 +153,13 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
         }
     }
 
-    LaunchedEffect(uiState.activeThreadId, messages.size, activeRun?.partialText?.length) {
-        val total = messages.size + if (activeRun != null) 1 else 0
+    // Track last message ID (not size!) so loading older history at top never snaps scroll to bottom
+    val lastMessageId = messages.lastOrNull()?.id
+    LaunchedEffect(uiState.activeConversationId, lastMessageId, activeRun?.partialText?.length) {
+        val loadMoreHeaderOffset = if (uiState.canLoadMoreMessages || uiState.isLoadingMoreMessages) 1 else 0
+        val total = loadMoreHeaderOffset + messages.size + (if (activeRun != null) 1 else 0)
         if (total > 0 && isNearBottom) {
-            listState.animateScrollToItem(total - 1)
+            listState.animateScrollToItem((total - 1).coerceAtLeast(0))
         }
     }
 
@@ -162,14 +168,25 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
         drawerContent = {
             AgyDrawerContent(
                 entities = uiState.entities,
-                activeThreadId = uiState.activeThreadId,
+                conversations = uiState.conversations,
+                activeConversationId = uiState.activeConversationId,
+                activeEntityId = activeEntity?.id,
                 serverConfig = uiState.serverConfig,
                 connectionStatus = uiState.connectionStatus,
                 avatarUrlBuilder = viewModel::buildAvatarUrl,
-                onSelectThread = { id ->
-                    viewModel.selectThread(id)
+                onSelectConversation = { id ->
+                    viewModel.selectConversation(id)
                     scope.launch { drawerState.close() }
                 },
+                onCreateNewConversation = { entityId ->
+                    viewModel.createNewConversation(entityId = entityId)
+                    scope.launch { drawerState.close() }
+                },
+                onRenameConversation = { conv ->
+                    renamingConversation = conv
+                },
+                onTogglePinConversation = viewModel::togglePinConversation,
+                onDeleteConversation = viewModel::deleteConversation,
                 onOpenCreateBot = {
                     scope.launch { drawerState.close() }
                     showCreateBotDialog = true
@@ -191,13 +208,12 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
                     totalOtherUnread = uiState.totalOtherUnread,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onOpenModelSheet = { showModelSheet = true },
-                    onNewChat = { viewModel.resetActiveSession() },
+                    onNewConversation = { viewModel.createNewConversation() },
                     onOpenSettings = { showSettingsSheet = true },
                 )
             },
             bottomBar = {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    // Inline tool permission approval cards docked cleanly above composer
                     val permissions = uiState.activePermissions
                     if (permissions.isNotEmpty()) {
                         Column(
@@ -244,80 +260,153 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                if (messages.isEmpty() && activeRun == null) {
-                    EmptyWelcomeStage(
-                        activeEntity = activeEntity,
-                        connectionStatus = uiState.connectionStatus,
-                        onQuickPrompt = viewModel::sendQuickPrompt,
-                        onOpenSettings = { showSettingsSheet = true },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
-                    ) {
-                        items(messages, key = { it.id.ifBlank { "${it.createdAt}_${it.text.hashCode()}" } }) { msg ->
-                            if (msg.role == "user") {
-                                UserMessageRow(
-                                    message = msg,
-                                    mediaUrlBuilder = viewModel::buildMediaUrl,
-                                    onImageClick = { lightboxUrl = it },
-                                )
-                            } else {
-                                val sender = msg.senderId?.let { entitiesById[it]?.name } ?: activeEntity?.name
-                                val isGroup = activeEntity?.kind == "group"
-                                AssistantMessageRow(
-                                    message = msg,
-                                    senderName = sender,
-                                    showSenderHeader = isGroup || (msg.senderId != null && msg.senderId != activeEntity?.id),
-                                    onResetSession = if (activeEntity?.kind != "group") viewModel::resetActiveSession else null,
-                                )
-                            }
-                        }
-
-                        if (activeRun != null) {
-                            item(key = "live_run_${activeRun.runId}") {
-                                LiveRunStreamCard(run = activeRun)
-                            }
-                        }
-
-                        item(key = "bottom_spacer") {
-                            Spacer(Modifier.height(6.dp))
+                when {
+                    uiState.isLoadingMessages && messages.isEmpty() && activeRun == null -> {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.textSecondary,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "加载对话…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textMuted,
+                            )
                         }
                     }
 
-                    // Floating scroll-to-bottom button when scrolled up
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = !isNearBottom && messages.isNotEmpty(),
-                        enter = fadeIn(),
-                        exit = fadeOut(),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(colors.surfaceElevated)
-                                .border(1.dp, colors.border, CircleShape)
-                                .clickable {
-                                    scope.launch {
-                                        val lastIdx = (messages.size + (if (activeRun != null) 1 else 0) - 1).coerceAtLeast(0)
-                                        listState.animateScrollToItem(lastIdx)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center,
+                    messages.isEmpty() && activeRun == null -> {
+                        EmptyWelcomeStage(
+                            activeEntity = activeEntity,
+                            connectionStatus = uiState.connectionStatus,
+                            onQuickPrompt = viewModel::sendQuickPrompt,
+                            onOpenSettings = { showSettingsSheet = true },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.South,
-                                contentDescription = "回到底部",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            // Top pagination pill ("Load older messages")
+                            if (uiState.canLoadMoreMessages || uiState.isLoadingMoreMessages) {
+                                item(key = "load_older_header") {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(colors.surface)
+                                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                                                .clickable(enabled = !uiState.isLoadingMoreMessages) {
+                                                    viewModel.loadMoreMessages()
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            if (uiState.isLoadingMoreMessages) {
+                                                CircularProgressIndicator(
+                                                    strokeWidth = 1.8.dp,
+                                                    color = colors.textSecondary,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                                Text(
+                                                    text = "正在加载更早消息…",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textSecondary,
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.History,
+                                                    contentDescription = null,
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Text(
+                                                    text = "加载更早的消息",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textSecondary,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            items(messages, key = { it.id.ifBlank { "${it.createdAt}_${it.text.hashCode()}" } }) { msg ->
+                                if (msg.role == "user") {
+                                    UserMessageRow(
+                                        message = msg,
+                                        mediaUrlBuilder = viewModel::buildMediaUrl,
+                                        onImageClick = { lightboxUrl = it },
+                                    )
+                                } else {
+                                    val sender = msg.senderId?.let { entitiesById[it]?.name } ?: activeEntity?.name
+                                    val isGroup = activeEntity?.kind == "group"
+                                    AssistantMessageRow(
+                                        message = msg,
+                                        senderName = sender,
+                                        showSenderHeader = isGroup || (msg.senderId != null && msg.senderId != activeEntity?.id),
+                                        onResetSession = if (activeEntity?.kind != "group") viewModel::resetActiveSession else null,
+                                    )
+                                }
+                            }
+
+                            if (activeRun != null) {
+                                item(key = "live_run_${activeRun.runId}") {
+                                    LiveRunStreamCard(run = activeRun)
+                                }
+                            }
+
+                            item(key = "bottom_spacer") {
+                                Spacer(Modifier.height(6.dp))
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = !isNearBottom && messages.isNotEmpty(),
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceElevated)
+                                    .border(1.dp, colors.border, CircleShape)
+                                    .clickable {
+                                        scope.launch {
+                                            val header = if (uiState.canLoadMoreMessages || uiState.isLoadingMoreMessages) 1 else 0
+                                            val lastIdx = (header + messages.size + (if (activeRun != null) 1 else 0) - 1)
+                                                .coerceAtLeast(0)
+                                            listState.animateScrollToItem(lastIdx)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.South,
+                                    contentDescription = "回到底部",
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -328,10 +417,24 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
     if (showModelSheet) {
         ModelAndThreadSheet(
             activeEntity = activeEntity,
+            activeConversation = activeConversation,
             acpModels = uiState.acpModels,
             onSwitchModel = viewModel::switchModel,
+            onRenameConversation = {
+                if (activeConversation != null) {
+                    renamingConversation = activeConversation
+                }
+            },
+            onTogglePinConversation = {
+                if (activeConversation != null) {
+                    viewModel.togglePinConversation(activeConversation.id)
+                }
+            },
             onResetSession = viewModel::resetActiveSession,
             onClearThread = viewModel::clearActiveThread,
+            onDeleteConversation = activeConversation?.let { conv ->
+                { viewModel.deleteConversation(conv.id) }
+            },
             onDeleteBot = viewModel::deleteBot,
             onDismiss = { showModelSheet = false },
         )
@@ -342,8 +445,12 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
             config = uiState.serverConfig,
             healthResult = uiState.healthCheckResult,
             isTesting = uiState.isTestingConnection,
+            notificationSettings = uiState.notificationSettings,
+            isSavingNotifications = uiState.isSavingNotifications,
+            onLoadNotificationSettings = viewModel::loadNotificationSettings,
             onTestConnection = viewModel::testConnection,
-            onSave = viewModel::saveServerConfig,
+            onSaveServer = viewModel::saveServerConfig,
+            onSaveNotifications = viewModel::saveNotificationSettings,
             onDismiss = { showSettingsSheet = false },
         )
     }
@@ -352,6 +459,15 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
         CreateBotDialog(
             onCreate = { name, role -> viewModel.createBot(name, role, null) },
             onDismiss = { showCreateBotDialog = false },
+        )
+    }
+
+    val targetRename = renamingConversation
+    if (targetRename != null) {
+        RenameConversationDialog(
+            currentTitle = targetRename.title,
+            onConfirm = { newTitle -> viewModel.renameConversation(targetRename.id, newTitle) },
+            onDismiss = { renamingConversation = null },
         )
     }
 
@@ -371,7 +487,7 @@ private fun GrokMinimalTopBar(
     totalOtherUnread: Int,
     onOpenDrawer: () -> Unit,
     onOpenModelSheet: () -> Unit,
-    onNewChat: () -> Unit,
+    onNewConversation: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = LocalAgyColors.current
@@ -390,12 +506,11 @@ private fun GrokMinimalTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Left: Drawer button with unread dot
         Box {
             IconButton(onClick = onOpenDrawer) {
                 Icon(
                     imageVector = Icons.Rounded.Menu,
-                    contentDescription = "打开侧边栏",
+                    contentDescription = "打开历史对话",
                     tint = colors.textPrimary,
                 )
             }
@@ -411,7 +526,6 @@ private fun GrokMinimalTopBar(
             }
         }
 
-        // Center: Grok/ChatGPT model + agent pill
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
@@ -445,18 +559,17 @@ private fun GrokMinimalTopBar(
             }
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = "切换模型或操作",
+                contentDescription = "切换模型或会话操作",
                 tint = colors.textMuted,
                 modifier = Modifier.size(16.dp),
             )
         }
 
-        // Right: Reset/New chat + Quick server settings
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onNewChat) {
+            IconButton(onClick = onNewConversation) {
                 Icon(
                     imageVector = Icons.Rounded.AddComment,
-                    contentDescription = "开启新上下文",
+                    contentDescription = "新建独立对话",
                     tint = colors.textSecondary,
                     modifier = Modifier.size(20.dp),
                 )
@@ -464,7 +577,7 @@ private fun GrokMinimalTopBar(
             IconButton(onClick = onOpenSettings) {
                 Icon(
                     imageVector = Icons.Rounded.Tune,
-                    contentDescription = "服务端设置",
+                    contentDescription = "服务端与推送设置",
                     tint = colors.textSecondary,
                     modifier = Modifier.size(20.dp),
                 )

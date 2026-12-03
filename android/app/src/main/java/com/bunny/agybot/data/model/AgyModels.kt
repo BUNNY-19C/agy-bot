@@ -40,6 +40,44 @@ data class Entity(
     val createdAt: String = "",
 )
 
+data class Conversation(
+    val id: String,
+    val entityId: String,
+    val title: String = "",
+    val titleSource: String = "default",
+    val pinned: Boolean = false,
+    val unread: Int = 0,
+    val lastTime: String = "",
+    val lastPreview: String = "",
+    val lastActivityAt: String = "",
+    val revision: Int = 1,
+    val isDefault: Boolean = false,
+    val createdAt: String = "",
+    val updatedAt: String = "",
+)
+
+internal fun Entity.toDefaultConversation() = Conversation(
+    id = id,
+    entityId = id,
+    title = name,
+    pinned = pinned,
+    unread = unread,
+    lastTime = lastTime,
+    lastPreview = lastPreview,
+    lastActivityAt = lastTime,
+    isDefault = true,
+    createdAt = createdAt,
+)
+
+data class NotificationSettings(
+    val ntfyUrl: String = "",
+    val barkUrl: String = "",
+    val webhookUrl: String = "",
+    val ntfyToken: String = "",
+    val webhookSecret: String = "",
+    val minRunMs: Long = 8000L,
+)
+
 @Serializable
 data class MessageAttachment(
     val id: String = "",
@@ -95,6 +133,18 @@ data class ChatMessage(
     val meta: MessageMeta? = null,
     val time: String = "",
     val createdAt: String = "",
+)
+
+data class MessagePage(
+    val conversationId: String,
+    val messages: List<ChatMessage>,
+    val nextCursor: String? = null,
+    val hasMore: Boolean = false,
+)
+
+data class DeleteConversationResult(
+    val deletedId: String,
+    val replacementConversation: Conversation? = null,
 )
 
 data class RunStatusEvent(
@@ -155,4 +205,8 @@ data class BootstrapData(
     val pendingPermissions: List<PermissionRequest>,
     val uiLang: String?,
     val uiTheme: String?,
+    val conversations: List<Conversation> = emptyList(),
+    val latestEventId: String? = null,
+    val notifications: NotificationSettings? = null,
+    val isV2: Boolean = false,
 )

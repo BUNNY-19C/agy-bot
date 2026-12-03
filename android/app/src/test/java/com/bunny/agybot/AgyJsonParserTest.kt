@@ -1,10 +1,14 @@
 package com.bunny.agybot
 
+import com.bunny.agybot.data.model.Conversation
+import com.bunny.agybot.data.model.DeleteConversationResult
+import com.bunny.agybot.data.model.NotificationSettings
 import com.bunny.agybot.data.network.AgyJsonParser
 import com.bunny.agybot.data.network.AgySseEvent
 import com.bunny.agybot.data.network.buildAvatarUrl
 import com.bunny.agybot.data.network.buildMediaUrl
 import com.bunny.agybot.data.network.normalizeBaseUrl
+import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +17,142 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgyJsonParserTest {
+    @Test
+    fun parsesV2BootstrapWithConversationsAndReplayCursor() {
+        val result = AgyJsonParser.parseBootstrapV2(
+            """
+            {
+              "entities":[{"id":"chief","name":"Chief"}],
+              "conversations":[
+                {"id":"conv_1","entityId":"chief","title":"Travel","titleSource":"user","pinned":true,
+                 "unread":2,"lastTime":"09:30","lastPreview":"Hello","revision":3,"isDefault":false,
+                 "lastActivityAt":"2026-12-03T09:30:00.000Z","createdAt":"2026-12-03T09:00:00.000Z",
+                 "updatedAt":"2026-12-03T09:31:00.000Z"},
+                {"id":"chief","entityId":"chief","isDefault":true}, null, {"id":"missing_entity"}
+              ],
+              "latestEventId":"abcdef123456:42",
+              "notifications":{"ntfyUrl":"https://notify.example/••••••","minRunMs":12000},
+              "activeRuns":[{"runId":"run_1","threadId":"conv_1","status":"running","active":true}],
+              "pendingPermissions":[{"id":"perm_1","threadId":"conv_1","runId":"run_1"}]
+            }
+            """.trimIndent()
+        )
+        assertTrue(result.isV2)
+        assertEquals("abcdef123456:42", result.latestEventId)
+        assertEquals("chief", result.entities.single().id)
+        assertEquals("conv_1", result.activeRuns.single().threadId)
+        assertEquals("conv_1", result.pendingPermissions.single().threadId)
+        assertTrue(result.messagesByThread.isEmpty())
+        assertEquals(
+            Conversation(
+                id = "conv_1", entityId = "chief", title = "Travel", titleSource = "user",
+                pinned = true, unread = 2, lastTime = "09:30", lastPreview = "Hello", revision = 3,
+                lastActivityAt = "2026-12-03T09:30:00.000Z", createdAt = "2026-12-03T09:00:00.000Z",
+                updatedAt = "2026-12-03T09:31:00.000Z",
+            ),
+            result.conversations.first(),
+        )
+        assertEquals(Conversation("chief", "chief", isDefault = true), result.conversations.last())
+        assertEquals(2, result.conversations.size)
+        assertEquals(NotificationSettings(ntfyUrl = "https://notify.example/••••••", minRunMs = 12000), result.notifications)
+    }
+
+    @Test
+    fun parsesPaginatedMessagesAndLegacyThreadId() {
+        val result = AgyJsonParser.parseMessagePage(
+            """
+            {"conversationId":"conv_1","threadId":"conv_1","nextCursor":"msg_1","hasMore":true,
+             "messages":[{"id":"msg_1","role":"user","text":"Older"},{"id":"msg_2","threadId":"conv_1","text":"Newer"}]}
+            """.trimIndent(),
+            "fallback",
+        )
+        assertEquals("conv_1", result.conversationId)
+        assertEquals(listOf("msg_1", "msg_2"), result.messages.map { it.id })
+        assertEquals("conv_1", result.messages.first().threadId)
+        assertEquals("msg_1", result.nextCursor)
+        assertTrue(result.hasMore)
+
+        val lastPage = AgyJsonParser.parseMessagePage(
+            """{"threadId":"chief","messages":[],"nextCursor":null,"hasMore":false}""",
+            "fallback",
+        )
+        assertEquals("chief", lastPage.conversationId)
+        assertTrue(lastPage.messages.isEmpty())
+        assertNull(lastPage.nextCursor)
+        assertFalse(lastPage.hasMore)
+        assertEquals("fallback", AgyJsonParser.parseMessagePage("{", "fallback").conversationId)
+    }
+
+    @Test
+    fun parsesConversationLifecycleAndResyncEvents() {
+        val created = """{"conversation":{"id":"conv_1","entityId":"chief"}}"""
+        assertEquals(
+            AgySseEvent.ConversationCreated(Conversation("conv_1", "chief")),
+            AgyJsonParser.parseSseEvent("conversation_created", created),
+        )
+        val updated = """{"conversation":{"id":"conv_1","entityId":"chief","title":"Travel","pinned":true}}"""
+        assertEquals(
+            AgySseEvent.ConversationUpdated(Conversation("conv_1", "chief", title = "Travel", pinned = true)),
+            AgyJsonParser.parseSseEvent("conversation_updated", updated),
+        )
+        val deleted = """
+            {"id":"conv_1","entityId":"chief",
+             "replacementConversation":{"id":"chief","entityId":"chief","isDefault":true,"revision":2}}
+        """.trimIndent()
+        assertEquals(
+            AgySseEvent.ConversationDeleted("conv_1", "chief", Conversation("chief", "chief", revision = 2, isDefault = true)),
+            AgyJsonParser.parseSseEvent("conversation_deleted", deleted),
+        )
+        assertEquals(
+            AgySseEvent.ResyncRequired("cursor_expired"),
+            AgyJsonParser.parseSseEvent("resync_required", """{"reason":"cursor_expired"}"""),
+        )
+        assertEquals(AgySseEvent.ResyncRequired(), AgyJsonParser.parseSseEvent("resync_required", "{}"))
+        assertNull(AgyJsonParser.parseSseEvent("conversation_updated", """{"conversation":null}"""))
+    }
+
+    @Test
+    fun parsesNotificationSettingsAndTheirSseEvent() {
+        val payload = """
+            {"ntfyUrl":"https://ntfy.example/••••••","barkUrl":"https://bark.example/••••••",
+             "webhookUrl":"https://hook.example/••••••","ntfyToken":"••••••","webhookSecret":"••••••","minRunMs":0}
+        """.trimIndent()
+        val expected = NotificationSettings(
+            ntfyUrl = "https://ntfy.example/••••••",
+            barkUrl = "https://bark.example/••••••",
+            webhookUrl = "https://hook.example/••••••",
+            ntfyToken = "••••••",
+            webhookSecret = "••••••",
+            minRunMs = 0,
+        )
+        assertEquals(expected, AgyJsonParser.parseNotificationSettings(Json.parseToJsonElement(payload)))
+        assertEquals(
+            AgySseEvent.NotificationSettingsUpdated(expected),
+            AgyJsonParser.parseSseEvent("notification_settings_updated", """{"settings":$payload}"""),
+        )
+        assertEquals(
+            NotificationSettings(),
+            AgyJsonParser.parseNotificationSettings(Json.parseToJsonElement("""{"minRunMs":"invalid"}""")),
+        )
+        assertNull(AgyJsonParser.parseNotificationSettings(Json.parseToJsonElement("[]")))
+    }
+
+    @Test
+    fun parsesDeleteConversationResultWithOptionalReplacement() {
+        val payload = """
+            {"ok":true,"id":"chief",
+             "replacementConversation":{"id":"chief","entityId":"chief","isDefault":true,"revision":4}}
+        """.trimIndent()
+        assertEquals(
+            DeleteConversationResult("chief", Conversation("chief", "chief", revision = 4, isDefault = true)),
+            AgyJsonParser.parseDeleteConversationResult(payload, "fallback"),
+        )
+        assertEquals(
+            DeleteConversationResult("fallback"),
+            AgyJsonParser.parseDeleteConversationResult("""{"ok":true,"replacementConversation":null}""", "fallback"),
+        )
+    }
+
     @Test
     fun normalizesServerUrls() {
         assertEquals("http://localhost:8790", normalizeBaseUrl("  localhost:8790//  "))
