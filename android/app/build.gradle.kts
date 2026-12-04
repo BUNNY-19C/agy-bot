@@ -15,8 +15,29 @@ android {
         applicationId = "com.bunny.agybot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 2
+        versionName = "2.1.0"
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+        val ksPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+        val kAlias = System.getenv("ANDROID_KEY_ALIAS")
+        val kPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        if (
+            !ksPath.isNullOrBlank() &&
+            !ksPassword.isNullOrBlank() &&
+            !kAlias.isNullOrBlank() &&
+            !kPassword.isNullOrBlank()
+        ) {
+            getByName("debug") {
+                storeFile = file(ksPath)
+                storeType = "PKCS12"
+                storePassword = ksPassword
+                keyAlias = kAlias
+                keyPassword = kPassword
+            }
+        }
     }
 
     compileOptions {

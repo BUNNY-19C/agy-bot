@@ -1,14 +1,17 @@
 package com.bunny.agybot.ui.components
 
+import android.content.Intent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,11 +32,16 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -51,8 +58,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -91,14 +101,12 @@ fun AgySparkMark(
     Canvas(modifier = Modifier.size(size)) {
         val center = Offset(this.size.width / 2f, this.size.height / 2f)
         val r = this.size.minDimension * 0.38f
-        // Outer orbital ring (Grok / minimalist geometric aesthetic)
         drawCircle(
             color = colors.border,
             radius = r,
             center = center,
             style = Stroke(width = this.size.minDimension * 0.055f),
         )
-        // Diagonal slash cutting across the ring
         drawLine(
             color = colors.accent,
             start = Offset(center.x - r * 0.78f, center.y + r * 0.78f),
@@ -106,7 +114,6 @@ fun AgySparkMark(
             strokeWidth = this.size.minDimension * 0.075f,
             cap = StrokeCap.Round,
         )
-        // Accent core node
         drawCircle(
             color = colors.accent.copy(alpha = pulse),
             radius = this.size.minDimension * 0.085f,
@@ -131,6 +138,7 @@ fun EmptyWelcomeStage(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAgyColors.current
+    val haptic = LocalHapticFeedback.current
     val isChief = activeEntity == null || activeEntity.kind == "chief"
     val botName = activeEntity?.name?.ifBlank { "Chief" } ?: "Chief"
 
@@ -204,7 +212,29 @@ fun EmptyWelcomeStage(
             textAlign = TextAlign.Center,
         )
 
-        if (connectionStatus == ConnectionStatus.ERROR || connectionStatus == ConnectionStatus.DISCONNECTED) {
+        if (connectionStatus == ConnectionStatus.CONNECTING) {
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 13.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 1.8.dp,
+                    color = colors.statusWorking,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = "正在连接服务端…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textSecondary,
+                )
+            }
+        } else if (connectionStatus == ConnectionStatus.ERROR || connectionStatus == ConnectionStatus.DISCONNECTED) {
             Spacer(Modifier.height(16.dp))
             Row(
                 modifier = Modifier
@@ -232,7 +262,6 @@ fun EmptyWelcomeStage(
 
         Spacer(Modifier.height(28.dp))
 
-        // Editorial 2-column suggestion cards
         val rows = suggestions.chunked(2)
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -250,7 +279,10 @@ fun EmptyWelcomeStage(
                                 .clip(RoundedCornerShape(18.dp))
                                 .background(colors.surface)
                                 .border(1.dp, colors.borderSubtle, RoundedCornerShape(18.dp))
-                                .clickable { onQuickPrompt(item.prompt) }
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onQuickPrompt(item.prompt)
+                                }
                                 .padding(horizontal = 14.dp, vertical = 13.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
@@ -285,16 +317,20 @@ fun EmptyWelcomeStage(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun UserMessageRow(
     message: ChatMessage,
     mediaUrlBuilder: (String) -> String,
     onImageClick: (String) -> Unit,
+    onReusePrompt: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAgyColors.current
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     val attachments = message.meta?.attachments.orEmpty()
+    var menuExpanded by remember(message.id) { mutableStateOf(false) }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -317,25 +353,71 @@ fun UserMessageRow(
         }
 
         if (message.text.isNotBlank()) {
-            Box(
-                modifier = Modifier
-                    .widthIn(max = 310.dp)
-                    .clip(
-                        RoundedCornerShape(
-                            topStart = 22.dp,
-                            topEnd = 22.dp,
-                            bottomStart = 22.dp,
-                            bottomEnd = 6.dp,
+            Box {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 310.dp)
+                        .clip(
+                            RoundedCornerShape(
+                                topStart = 22.dp,
+                                topEnd = 22.dp,
+                                bottomStart = 22.dp,
+                                bottomEnd = 6.dp,
+                            )
                         )
+                        .background(colors.userBubble)
+                        .combinedClickable(
+                            onClick = {},
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                menuExpanded = true
+                            },
+                        )
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                ) {
+                    Text(
+                        text = message.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = colors.textPrimary,
                     )
-                    .background(colors.userBubble)
-                    .padding(horizontal = 16.dp, vertical = 11.dp),
-            ) {
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = colors.textPrimary,
-                )
+                }
+
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = colors.surfaceElevated,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("复制提问", color = colors.textPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            clipboard.setText(AnnotatedString(message.text))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("填回输入框编辑", color = colors.textPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onReusePrompt(message.text)
+                        },
+                    )
+                }
             }
         }
     }
@@ -378,14 +460,22 @@ private fun AttachmentPreviewItem(
                 tint = colors.textSecondary,
                 modifier = Modifier.size(15.dp),
             )
-            Text(
-                text = attachment.name.ifBlank { "附件" },
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 180.dp),
-            )
+            Column(modifier = Modifier.widthIn(max = 180.dp)) {
+                Text(
+                    text = attachment.name.ifBlank { "附件" },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (attachment.size > 0) {
+                    Text(
+                        text = formatFileSize(attachment.size),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted,
+                    )
+                }
+            }
         }
     }
 }
@@ -395,11 +485,14 @@ fun AssistantMessageRow(
     message: ChatMessage,
     senderName: String?,
     showSenderHeader: Boolean,
+    onRegenerate: (() -> Unit)? = null,
     onResetSession: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAgyColors.current
     val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
     var copied by remember(message.id) { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -481,21 +574,22 @@ fun AssistantMessageRow(
             }
         }
 
-        // Subtle Grok/ChatGPT footer actions
+        // Subtle Grok/ChatGPT footer actions: Copy, Share, Regenerate, Reset, Time
         if (message.text.isNotBlank()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.padding(top = 2.dp),
             ) {
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             clipboard.setText(AnnotatedString(message.text))
                             copied = true
                         }
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -503,7 +597,7 @@ fun AssistantMessageRow(
                         imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                         contentDescription = "复制回复",
                         tint = if (copied) colors.statusOnline else colors.textMuted,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(15.dp),
                     )
                     if (copied) {
                         Text(
@@ -514,16 +608,63 @@ fun AssistantMessageRow(
                     }
                 }
 
-                if (onResetSession != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, message.text)
+                            }
+                            context.startActivity(Intent.createChooser(sendIntent, "分享回复"))
+                        }
+                        .padding(4.dp),
+                ) {
                     Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "重置上下文",
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = "分享回复",
                         tint = colors.textMuted,
-                        modifier = Modifier
-                            .size(15.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onResetSession),
+                        modifier = Modifier.size(15.dp),
                     )
+                }
+
+                if (onRegenerate != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onRegenerate()
+                            }
+                            .padding(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Replay,
+                            contentDescription = "重新生成",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+
+                if (onResetSession != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onResetSession()
+                            }
+                            .padding(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "重置上下文",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
 
                 if (message.time.isNotBlank()) {
@@ -603,6 +744,12 @@ private fun RoutingTraceRow(
             }
         }
     }
+}
+
+fun formatFileSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "${bytes / 1024L} KB"
+    else -> "$bytes B"
 }
 
 fun shortModelLabel(modelId: String): String {

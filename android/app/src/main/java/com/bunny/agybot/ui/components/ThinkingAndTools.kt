@@ -53,6 +53,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -361,6 +363,7 @@ fun PermissionApprovalCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAgyColors.current
+    val haptic = LocalHapticFeedback.current
     var showRawInput by remember(permission.id) { mutableStateOf(false) }
 
     Column(
@@ -443,7 +446,10 @@ fun PermissionApprovalCard(
                         opt.name.contains("deny", ignoreCase = true)
                     if (index == 0 && !isReject) {
                         Button(
-                            onClick = { onDecision(opt.optionId, false) },
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onDecision(opt.optionId, false)
+                            },
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = colors.accent,
@@ -454,7 +460,10 @@ fun PermissionApprovalCard(
                         }
                     } else {
                         OutlinedButton(
-                            onClick = { onDecision(opt.optionId, false) },
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onDecision(opt.optionId, false)
+                            },
                             shape = RoundedCornerShape(999.dp),
                         ) {
                             Text(
@@ -467,7 +476,10 @@ fun PermissionApprovalCard(
                 }
             } else {
                 Button(
-                    onClick = { onDecision("allow", false) },
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDecision("allow", false)
+                    },
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
@@ -479,7 +491,10 @@ fun PermissionApprovalCard(
             }
 
             OutlinedButton(
-                onClick = { onDecision(null, true) },
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onDecision(null, true)
+                },
                 shape = RoundedCornerShape(999.dp),
             ) {
                 Text("取消", style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)

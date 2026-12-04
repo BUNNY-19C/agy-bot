@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -34,14 +36,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bunny.agybot.ui.theme.LocalAgyColors
@@ -50,10 +57,20 @@ import kotlinx.coroutines.delay
 private sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
     data class CodeBlock(val language: String, val code: String) : MdBlock
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
     data class Quote(val text: String) : MdBlock
     data class BulletItem(val marker: String, val text: String) : MdBlock
     data object Divider : MdBlock
     data class Paragraph(val text: String) : MdBlock
+}
+
+private val TABLE_DIVIDER_RE = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+(\\s*:?-+:?\\s*)\\|?$")
+
+private fun splitTableRow(line: String): List<String> {
+    var s = line.trim()
+    if (s.startsWith("|")) s = s.substring(1)
+    if (s.endsWith("|")) s = s.dropLast(1)
+    return s.split("|").map { it.trim() }
 }
 
 private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
@@ -92,6 +109,24 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             flushParagraph()
             i++
             continue
+        }
+
+        // Markdown table detection: header line with '|' followed by divider line
+        if (trimmed.contains("|") && i + 1 < lines.size && TABLE_DIVIDER_RE.matches(lines[i + 1].trim())) {
+            flushParagraph()
+            val headers = splitTableRow(trimmed)
+            i += 2
+            val rows = mutableListOf<List<String>>()
+            while (i < lines.size) {
+                val rTrim = lines[i].trim()
+                if (rTrim.isEmpty() || !rTrim.contains("|")) break
+                rows += splitTableRow(rTrim)
+                i++
+            }
+            if (headers.isNotEmpty()) {
+                blocks += MdBlock.Table(headers, rows)
+                continue
+            }
         }
 
         if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
@@ -184,6 +219,18 @@ private fun parseInlineMarkdown(
             }
         }
 
+        // Strikethrough: ~~...~~
+        if (i + 1 < n && text[i] == '~' && text[i + 1] == '~') {
+            val end = text.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
+                append(text.substring(i + 2, end))
+                pop()
+                i = end + 2
+                continue
+            }
+        }
+
         // Italic: *...*
         if (text[i] == '*' && (i + 1 < n && text[i + 1] != ' ' && text[i + 1] != '*')) {
             val end = text.indexOf('*', i + 1)
@@ -196,21 +243,32 @@ private fun parseInlineMarkdown(
             }
         }
 
-        // Link: [label](url)
+        // Clickable Markdown Link: [label](https://...)
         if (text[i] == '[') {
             val closeBracket = text.indexOf(']', i + 1)
             if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
                 val closeParen = text.indexOf(')', closeBracket + 2)
                 if (closeParen > closeBracket + 2) {
                     val label = text.substring(i + 1, closeBracket)
-                    pushStyle(
-                        SpanStyle(
-                            color = linkColor,
-                            textDecoration = TextDecoration.Underline,
-                        )
+                    val url = text.substring(closeBracket + 2, closeParen).trim()
+                    val linkStyle = SpanStyle(
+                        color = linkColor,
+                        textDecoration = TextDecoration.Underline,
                     )
-                    append(label)
-                    pop()
+                    if (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
+                        withLink(
+                            LinkAnnotation.Url(
+                                url = url,
+                                styles = TextLinkStyles(style = linkStyle),
+                            )
+                        ) {
+                            append(label)
+                        }
+                    } else {
+                        pushStyle(linkStyle)
+                        append(label)
+                        pop()
+                    }
                     i = closeParen + 1
                     continue
                 }
@@ -288,7 +346,7 @@ fun MarkdownText(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(colors.surface)
                                 .padding(vertical = 8.dp, horizontal = 12.dp),
                         ) {
@@ -306,6 +364,14 @@ fun MarkdownText(
                                 color = colors.textSecondary,
                             )
                         }
+                    }
+
+                    is MdBlock.Table -> {
+                        MarkdownTableCard(
+                            headers = block.headers,
+                            rows = block.rows,
+                            linkColor = linkColor,
+                        )
                     }
 
                     MdBlock.Divider -> {
@@ -332,12 +398,73 @@ fun MarkdownText(
 }
 
 @Composable
+private fun MarkdownTableCard(
+    headers: List<String>,
+    rows: List<List<String>>,
+    linkColor: Color,
+) {
+    val colors = LocalAgyColors.current
+    val colCount = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)
+    if (colCount == 0) return
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.borderSubtle, RoundedCornerShape(14.dp))
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        Column(modifier = Modifier.width(IntrinsicSize.Max)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.codeHeader)
+                    .padding(vertical = 8.dp, horizontal = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                for (c in 0 until colCount) {
+                    val cell = headers.getOrNull(c).orEmpty()
+                    Text(
+                        text = parseInlineMarkdown(cell, colors.chipBg, colors.textPrimary, linkColor),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textPrimary,
+                        modifier = Modifier.widthIn(min = 84.dp, max = 210.dp),
+                    )
+                }
+            }
+            rows.forEachIndexed { rIdx, row ->
+                HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (rIdx % 2 == 1) colors.codeBg else Color.Transparent)
+                        .padding(vertical = 8.dp, horizontal = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    for (c in 0 until colCount) {
+                        val cell = row.getOrNull(c).orEmpty()
+                        Text(
+                            text = parseInlineMarkdown(cell, colors.chipBg, colors.textSecondary, linkColor),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.widthIn(min = 84.dp, max = 210.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CodeBlockCard(
     language: String,
     code: String,
 ) {
     val colors = LocalAgyColors.current
     val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -371,6 +498,7 @@ private fun CodeBlockCard(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         clipboard.setText(AnnotatedString(code))
                         copied = true
                     }

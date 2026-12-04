@@ -2,6 +2,7 @@ package com.bunny.agybot.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,14 +11,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -46,8 +45,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,8 +76,16 @@ fun FloatingComposer(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAgyColors.current
+    val haptic = LocalHapticFeedback.current
+    val keyboard = LocalSoftwareKeyboardController.current
     var attachMenuOpen by remember { mutableStateOf(false) }
+    var isFocused by remember { mutableStateOf(false) }
+
     val canSend = (text.isNotBlank() || attachments.isNotEmpty()) && !isUploading && !isSending
+    val borderColor by animateColorAsState(
+        targetValue = if (isFocused) colors.textMuted else colors.border,
+        label = "composer_border",
+    )
 
     Column(
         modifier = modifier
@@ -85,7 +96,6 @@ fun FloatingComposer(
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Pending attachments strip
         AnimatedVisibility(visible = attachments.isNotEmpty() || isUploading) {
             Row(
                 modifier = Modifier
@@ -98,7 +108,10 @@ fun FloatingComposer(
                     ComposerAttachmentChip(
                         attachment = att,
                         mediaUrlBuilder = mediaUrlBuilder,
-                        onRemove = { onRemoveAttachment(att.id) },
+                        onRemove = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onRemoveAttachment(att.id)
+                        },
                     )
                 }
                 if (isUploading) {
@@ -126,23 +139,26 @@ fun FloatingComposer(
             }
         }
 
-        // Grok / ChatGPT floating rounded capsule
+        // Grok / ChatGPT floating rounded capsule with tactile focus border
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(28.dp))
                 .background(colors.surfaceElevated)
-                .border(1.dp, colors.border, RoundedCornerShape(28.dp))
-                .padding(start = 8.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                .border(1.dp, borderColor, RoundedCornerShape(28.dp))
+                .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box {
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
-                        .clickable { attachMenuOpen = true },
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            attachMenuOpen = true
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -189,34 +205,48 @@ fun FloatingComposer(
                 }
             }
 
-            Box(
+            Column(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 36.dp, max = 148.dp)
-                    .padding(vertical = 6.dp),
-                contentAlignment = Alignment.CenterStart,
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                if (text.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = colors.textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 24.dp, max = 148.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (text.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = text,
+                        onValueChange = onTextChange,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
+                        cursorBrush = SolidColor(colors.accent),
+                        maxLines = 6,
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { isFocused = it.isFocused },
                     )
                 }
-                BasicTextField(
-                    value = text,
-                    onValueChange = onTextChange,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
-                    cursorBrush = SolidColor(colors.accent),
-                    maxLines = 6,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (text.length >= 200) {
+                    Text(
+                        text = "${text.length} 字",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted,
+                    )
+                }
             }
 
-            // Dynamic right circular action button (Stop / Loading / Send)
             val actionState = when {
                 isRunning -> 0
                 isSending -> 1
@@ -234,11 +264,17 @@ fun FloatingComposer(
 
             Box(
                 modifier = Modifier
-                    .size(36.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
                     .background(buttonBg)
                     .clickable(enabled = isRunning || canSend) {
-                        if (isRunning) onCancelRun() else onSend()
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (isRunning) {
+                            onCancelRun()
+                        } else {
+                            keyboard?.hide()
+                            onSend()
+                        }
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -259,7 +295,7 @@ fun FloatingComposer(
                             imageVector = Icons.Rounded.ArrowUpward,
                             contentDescription = "发送",
                             tint = buttonFg,
-                            modifier = Modifier.size(19.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
@@ -303,17 +339,25 @@ private fun ComposerAttachmentChip(
                 modifier = Modifier.size(16.dp),
             )
         }
-        Text(
-            text = attachment.name.ifBlank { "附件" },
-            style = MaterialTheme.typography.labelSmall,
-            color = colors.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 120.dp),
-        )
+        Column(modifier = Modifier.widthIn(max = 128.dp)) {
+            Text(
+                text = attachment.name.ifBlank { "附件" },
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (attachment.size > 0) {
+                Text(
+                    text = formatFileSize(attachment.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted,
+                )
+            }
+        }
         Box(
             modifier = Modifier
-                .size(18.dp)
+                .size(20.dp)
                 .clip(CircleShape)
                 .background(colors.chipBg)
                 .clickable(onClick = onRemove),

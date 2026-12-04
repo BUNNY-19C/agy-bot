@@ -1,8 +1,10 @@
 package com.bunny.agybot.ui.components
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -76,7 +78,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -96,6 +100,9 @@ import com.bunny.agybot.data.model.NotificationSettings
 import com.bunny.agybot.data.model.ServerConfig
 import com.bunny.agybot.data.model.ThemeMode
 import com.bunny.agybot.ui.theme.LocalAgyColors
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 private val FALLBACK_MODELS = listOf(
     AcpModelOption("gemini-4-neon-high", "Gemini 4 Neon (High)", "深度推理与复杂编码"),
@@ -103,6 +110,17 @@ private val FALLBACK_MODELS = listOf(
     AcpModelOption("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", "快速均衡"),
     AcpModelOption("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", "轻量极速"),
 )
+
+private fun isConversationToday(conv: Conversation, today: LocalDate): Boolean {
+    val iso = conv.lastActivityAt.ifBlank { conv.updatedAt.ifBlank { conv.createdAt } }
+    if (iso.isBlank()) return true
+    return try {
+        val date = Instant.parse(iso).atZone(ZoneId.systemDefault()).toLocalDate()
+        date == today
+    } catch (_: Exception) {
+        iso.startsWith(today.toString())
+    }
+}
 
 @Composable
 fun AgyDrawerContent(
@@ -117,17 +135,17 @@ fun AgyDrawerContent(
     onCreateNewConversation: (entityId: String?) -> Unit,
     onRenameConversation: (Conversation) -> Unit,
     onTogglePinConversation: (String) -> Unit,
-    onDeleteConversation: (String) -> Unit,
+    onRequestDeleteConversation: (Conversation) -> Unit,
     onOpenCreateBot: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = LocalAgyColors.current
+    val haptic = LocalHapticFeedback.current
     var query by remember { mutableStateOf("") }
     var selectedEntityFilter by remember { mutableStateOf<String?>(null) }
 
     val entitiesById = remember(entities) { entities.associateBy { it.id } }
 
-    // Fallback: if conversations is empty (e.g. initial connect on older server), synthesize display list
     val effectiveConversations = remember(conversations, entities) {
         if (conversations.isNotEmpty()) {
             conversations
@@ -161,13 +179,16 @@ fun AgyDrawerContent(
         }
     }
 
+    val today = remember { LocalDate.now() }
     val pinnedConvs = remember(filteredConversations) { filteredConversations.filter { it.pinned } }
-    val recentConvs = remember(filteredConversations) { filteredConversations.filterNot { it.pinned } }
+    val unpinnedConvs = remember(filteredConversations) { filteredConversations.filterNot { it.pinned } }
+    val todayConvs = remember(unpinnedConvs, today) { unpinnedConvs.filter { isConversationToday(it, today) } }
+    val earlierConvs = remember(unpinnedConvs, today) { unpinnedConvs.filterNot { isConversationToday(it, today) } }
 
     ModalDrawerSheet(
         drawerContainerColor = colors.surface,
         drawerContentColor = colors.textPrimary,
-        modifier = Modifier.width(316.dp),
+        modifier = Modifier.width(318.dp),
     ) {
         Column(
             modifier = Modifier
@@ -176,7 +197,6 @@ fun AgyDrawerContent(
                 .navigationBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 12.dp),
         ) {
-            // Top bar: Logo + Primary "+ 新对话" pill + "+ 专员" icon
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -200,11 +220,14 @@ fun AgyDrawerContent(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(34.dp)
                             .clip(CircleShape)
                             .background(colors.chipBg)
                             .border(1.dp, colors.border, CircleShape)
-                            .clickable(onClick = onOpenCreateBot),
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenCreateBot()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -219,8 +242,11 @@ fun AgyDrawerContent(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(colors.accent)
-                            .clickable { onCreateNewConversation(selectedEntityFilter ?: activeEntityId) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onCreateNewConversation(selectedEntityFilter ?: activeEntityId)
+                            }
+                            .padding(horizontal = 13.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -241,7 +267,7 @@ fun AgyDrawerContent(
 
             Spacer(Modifier.height(12.dp))
 
-            // Minimalist search pill
+            // Search bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -287,7 +313,7 @@ fun AgyDrawerContent(
                 }
             }
 
-            // Horizontal agent filter strip (when > 1 entity exists)
+            // Agent filter strip
             if (entities.size > 1) {
                 Spacer(Modifier.height(10.dp))
                 Row(
@@ -315,7 +341,7 @@ fun AgyDrawerContent(
 
             Spacer(Modifier.height(10.dp))
 
-            // Conversations list
+            // Grouped conversations list (Pinned / Today / Earlier)
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -332,14 +358,14 @@ fun AgyDrawerContent(
                             onClick = { onSelectConversation(conv.id) },
                             onRename = { onRenameConversation(conv) },
                             onTogglePin = { onTogglePinConversation(conv.id) },
-                            onDelete = { onDeleteConversation(conv.id) },
+                            onDelete = { onRequestDeleteConversation(conv) },
                         )
                     }
                 }
 
-                if (recentConvs.isNotEmpty()) {
-                    item(key = "hdr_recent") { DrawerSectionLabel("最近对话") }
-                    items(recentConvs, key = { it.id }) { conv ->
+                if (todayConvs.isNotEmpty()) {
+                    item(key = "hdr_today") { DrawerSectionLabel("今天") }
+                    items(todayConvs, key = { it.id }) { conv ->
                         DrawerConversationRow(
                             conversation = conv,
                             entity = entitiesById[conv.entityId],
@@ -349,12 +375,29 @@ fun AgyDrawerContent(
                             onClick = { onSelectConversation(conv.id) },
                             onRename = { onRenameConversation(conv) },
                             onTogglePin = { onTogglePinConversation(conv.id) },
-                            onDelete = { onDeleteConversation(conv.id) },
+                            onDelete = { onRequestDeleteConversation(conv) },
                         )
                     }
                 }
 
-                if (pinnedConvs.isEmpty() && recentConvs.isEmpty()) {
+                if (earlierConvs.isNotEmpty()) {
+                    item(key = "hdr_earlier") { DrawerSectionLabel("更早") }
+                    items(earlierConvs, key = { it.id }) { conv ->
+                        DrawerConversationRow(
+                            conversation = conv,
+                            entity = entitiesById[conv.entityId],
+                            selected = conv.id == activeConversationId,
+                            showEntityTag = selectedEntityFilter == null && entities.size > 1,
+                            avatarUrlBuilder = avatarUrlBuilder,
+                            onClick = { onSelectConversation(conv.id) },
+                            onRename = { onRenameConversation(conv) },
+                            onTogglePin = { onTogglePinConversation(conv.id) },
+                            onDelete = { onRequestDeleteConversation(conv) },
+                        )
+                    }
+                }
+
+                if (pinnedConvs.isEmpty() && todayConvs.isEmpty() && earlierConvs.isEmpty()) {
                     item(key = "empty_conv_search") {
                         Column(
                             modifier = Modifier
@@ -381,7 +424,6 @@ fun AgyDrawerContent(
 
             HorizontalDivider(color = colors.borderSubtle, modifier = Modifier.padding(vertical = 10.dp))
 
-            // Footer: Server connection card
             val statusColor = when (connectionStatus) {
                 ConnectionStatus.CONNECTED -> colors.statusOnline
                 ConnectionStatus.CONNECTING -> colors.statusWorking
@@ -477,6 +519,7 @@ private fun DrawerSectionLabel(text: String) {
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DrawerConversationRow(
     conversation: Conversation,
@@ -490,6 +533,7 @@ private fun DrawerConversationRow(
     onDelete: () -> Unit,
 ) {
     val colors = LocalAgyColors.current
+    val haptic = LocalHapticFeedback.current
     var menuExpanded by remember { mutableStateOf(false) }
 
     val displayTitle = conversation.title.ifBlank {
@@ -501,12 +545,17 @@ private fun DrawerConversationRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(if (selected) colors.surfaceElevated else Color.Transparent)
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    menuExpanded = true
+                },
+            )
             .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        // Subtle entity avatar / monogram
         val avatarUrl = entity?.avatarUrl.orEmpty()
         if (avatarUrl.isNotBlank()) {
             AsyncImage(
@@ -632,6 +681,7 @@ private fun DrawerConversationRow(
                     leadingIcon = { Icon(Icons.Rounded.PushPin, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(17.dp)) },
                     onClick = {
                         menuExpanded = false
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onTogglePin()
                     },
                 )
@@ -658,12 +708,13 @@ fun ModelAndThreadSheet(
     onRenameConversation: () -> Unit,
     onTogglePinConversation: () -> Unit,
     onResetSession: () -> Unit,
-    onClearThread: () -> Unit,
-    onDeleteConversation: (() -> Unit)?,
-    onDeleteBot: ((String) -> Unit)?,
+    onRequestClearThread: () -> Unit,
+    onRequestDeleteConversation: (() -> Unit)?,
+    onRequestDeleteBot: ((Entity) -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalAgyColors.current
+    val haptic = LocalHapticFeedback.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val models = remember(acpModels) {
         if (acpModels.isNotEmpty()) acpModels else FALLBACK_MODELS
@@ -725,6 +776,7 @@ fun ModelAndThreadSheet(
                         }
                         IconButton(
                             onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onTogglePinConversation()
                                 onDismiss()
                             },
@@ -760,6 +812,7 @@ fun ModelAndThreadSheet(
                                     RoundedCornerShape(14.dp),
                                 )
                                 .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSwitchModel(m.id)
                                     onDismiss()
                                 }
@@ -802,6 +855,7 @@ fun ModelAndThreadSheet(
                 if (activeEntity?.kind != "group") {
                     OutlinedButton(
                         onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onResetSession()
                             onDismiss()
                         },
@@ -816,8 +870,8 @@ fun ModelAndThreadSheet(
 
                 OutlinedButton(
                     onClick = {
-                        onClearThread()
                         onDismiss()
+                        onRequestClearThread()
                     },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.weight(1f),
@@ -832,22 +886,22 @@ fun ModelAndThreadSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                if (onDeleteConversation != null && activeConversation != null) {
+                if (onRequestDeleteConversation != null && activeConversation != null) {
                     TextButton(
                         onClick = {
-                            onDeleteConversation()
                             onDismiss()
+                            onRequestDeleteConversation()
                         },
                     ) {
                         Text("删除当前对话", color = colors.statusError)
                     }
                 }
 
-                if (onDeleteBot != null && activeEntity != null && activeEntity.kind == "bot" && activeEntity.id != "chief") {
+                if (onRequestDeleteBot != null && activeEntity != null && activeEntity.kind == "bot" && activeEntity.id != "chief") {
                     TextButton(
                         onClick = {
-                            onDeleteBot(activeEntity.id)
                             onDismiss()
+                            onRequestDeleteBot(activeEntity)
                         },
                     ) {
                         Text("删除此专员", color = colors.statusError)
@@ -877,7 +931,7 @@ fun ServerSettingsSheet(
     val colors = LocalAgyColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = Server & Theme, 1 = Push Notifications
+    var selectedTab by remember { mutableIntStateOf(0) }
     var url by remember(config.serverUrl) { mutableStateOf(config.serverUrl) }
     var token by remember(config.apiToken) { mutableStateOf(config.apiToken) }
     var selectedTheme by remember(config.themeMode) { mutableStateOf(config.themeMode) }
@@ -910,7 +964,6 @@ fun ServerSettingsSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Segmented tab switcher
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -953,10 +1006,16 @@ fun ServerSettingsSheet(
                         onClick = { url = "http://127.0.0.1:8790" },
                     )
                     PresetChip(
-                        label = "Tailscale 示例",
+                        label = "J1900 Tailscale",
                         onClick = { url = "https://debian.tail1551c9.ts.net:8790" },
                     )
                 }
+
+                Text(
+                    text = "USB 调试需电脑执行 adb reverse tcp:8790 tcp:8790；远程访问请开启手机 Tailscale。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted,
+                )
 
                 OutlinedTextField(
                     value = token,
@@ -1073,7 +1132,6 @@ fun ServerSettingsSheet(
                     }
                 }
             } else {
-                // Push notifications tab
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1257,6 +1315,48 @@ private fun ThemeChoicePill(
             color = if (selected) colors.onAccent else colors.textPrimary,
         )
     }
+}
+
+@Composable
+fun ConfirmActionDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    destructive: Boolean = true,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalAgyColors.current
+    val haptic = LocalHapticFeedback.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        titleContentColor = colors.textPrimary,
+        textContentColor = colors.textSecondary,
+        title = { Text(title) },
+        text = { Text(message, style = MaterialTheme.typography.bodyMedium) },
+        confirmButton = {
+            Button(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onConfirm()
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (destructive) colors.statusError else colors.accent,
+                    contentColor = if (destructive) Color.White else colors.onAccent,
+                ),
+            ) {
+                Text(confirmLabel)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = colors.textSecondary)
+            }
+        },
+    )
 }
 
 @Composable
