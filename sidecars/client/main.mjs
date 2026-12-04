@@ -12,6 +12,7 @@ if (nodeMaj < 22 || (nodeMaj === 22 && nodeMin < 13)) {
 }
 
 import http from 'node:http';
+import { isIP } from 'node:net';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,6 +51,10 @@ const WEB_DIR = path.join(__dirname, 'web');
 const ASSETS_DIR = path.resolve(__dirname, '..', '..', 'assets');
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const AUTH_FAILURE_LIMIT = 10;
+const AUTH_FAILURE_WINDOW_MS = 5 * 60_000;
+const AUTH_FAILURE_MAX_CLIENTS = 10_000;
+const AUTH_FAILURE_SWEEP_MS = 60_000;
 const FALLBACK_ACP_MODELS = [
   { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
   { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
@@ -359,9 +364,37 @@ export async function startServer(opts = {}) {
   const allowedHosts = parseAllowedHosts(opts.allowedHosts ?? process.env.AGY_BOT_ALLOWED_HOSTS);
   const apiToken = Buffer.from(String(opts.apiToken ?? process.env.AGY_BOT_API_TOKEN ?? '').trim());
   const authRequired = apiToken.length > 0;
+  const disablePublicWebui = process.env.AGY_BOT_DISABLE_PUBLIC_WEBUI === '1';
   const dataDir = opts.dataDir || resolveDataDir();
   const AVATARS_DIR = path.join(dataDir, 'avatars');
   const UPLOADS_DIR = path.join(dataDir, 'uploads');
+  const authFailures = new Map();
+  let nextAuthFailureSweep = 0;
+
+  function recordAuthFailure(client) {
+    const now = Date.now();
+    const cutoff = now - AUTH_FAILURE_WINDOW_MS;
+    if (now >= nextAuthFailureSweep) {
+      for (const [key, failures] of authFailures) {
+        if (failures.at(-1) <= cutoff) authFailures.delete(key);
+      }
+      nextAuthFailureSweep = now + AUTH_FAILURE_SWEEP_MS;
+    }
+
+    const failures = authFailures.get(client) ?? [];
+    while (failures.length > 0 && failures[0] <= cutoff) failures.shift();
+    if (failures.length >= AUTH_FAILURE_LIMIT) {
+      return Math.ceil((failures[0] - cutoff) / 1000);
+    }
+
+    // Keep existing limits intact when a burst of new addresses fills the map.
+    if (!authFailures.has(client) && authFailures.size >= AUTH_FAILURE_MAX_CLIENTS) {
+      return Math.ceil((nextAuthFailureSweep - now) / 1000);
+    }
+    failures.push(now);
+    authFailures.set(client, failures);
+    return 0;
+  }
 
   async function handleRawUpload(req, res) {
     const rejectLargeUpload = () => {
@@ -591,6 +624,13 @@ export async function startServer(opts = {}) {
 
   async function handleRequest(req, res) {
     const method = (req.method || 'GET').toUpperCase();
+    const hostHeader = String(req.headers.host || '').trim();
+    const remoteAddress = req.socket.remoteAddress;
+    const loopbackHost = LOOPBACK_HOST_RE.test(hostHeader);
+    const localRequest = loopbackHost && isLoopbackRemoteAddress(remoteAddress);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!localRequest) res.setHeader('X-Frame-Options', 'DENY');
+
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = parsedUrl.pathname;
 
@@ -604,17 +644,27 @@ export async function startServer(opts = {}) {
           !(queryAuthAllowed && matchesApiToken(parsedUrl.searchParams.get('token'), apiToken))) {
         if ((method === 'GET' || method === 'HEAD') && pathname === '/api/health') {
           sendJson(res, 200, { ok: true, authRequired });
-        } else {
-          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
         }
+        const connectingIp = req.headers['cf-connecting-ip'];
+        const fromAllowedProxy = !loopbackHost && isAllowedHost(hostHeader, remoteAddress, allowedHosts);
+        const client = fromAllowedProxy && typeof connectingIp === 'string' && isIP(connectingIp)
+          ? connectingIp
+          : remoteAddress;
+        const retryAfter = recordAuthFailure(client);
+        if (retryAfter > 0) {
+          res.setHeader('Retry-After', retryAfter);
+          sendJson(res, 429, { error: 'Too many authentication failures' });
+          return;
+        }
+        sendJson(res, 401, { error: 'Unauthorized' });
         return;
       }
     }
 
     if (pathname.startsWith('/api/v2/') ||
         (pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD')) {
-      const hostHeader = String(req.headers.host || '');
-      if (!isAllowedHost(hostHeader, req.socket?.remoteAddress, allowedHosts)) {
+      if (!isAllowedHost(hostHeader, remoteAddress, allowedHosts)) {
         sendJson(res, 403, { error: 'Forbidden non-loopback Host header' });
         return;
       }
@@ -627,6 +677,10 @@ export async function startServer(opts = {}) {
     if (method === 'GET' || method === 'HEAD') {
       const staticEntry = STATIC_ROUTES.get(pathname);
       if (staticEntry) {
+        if (disablePublicWebui && !localRequest) {
+          sendJson(res, 404, { error: 'Not found' });
+          return;
+        }
         try {
           const buf = await fs.readFile(staticEntry.file);
           res.writeHead(200, {
@@ -694,7 +748,6 @@ export async function startServer(opts = {}) {
         res.writeHead(200, {
           'Content-Type': resolvedMime,
           'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
           'Content-Length': buf?.length ?? st.size,
         });
         if (method === 'HEAD') {
@@ -736,7 +789,6 @@ export async function startServer(opts = {}) {
         res.writeHead(200, {
           'Content-Type': mimeType,
           'Cache-Control': authRequired ? 'no-store' : 'public, max-age=31536000, immutable',
-          'X-Content-Type-Options': 'nosniff',
           'Content-Length': buf.length,
         });
         if (method === 'HEAD') {
