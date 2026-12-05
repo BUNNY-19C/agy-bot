@@ -1,4 +1,4 @@
-name: Android debug APK
+name: Android APK
 
 on:
   push:
@@ -24,32 +24,41 @@ jobs:
         with:
           gradle-version: '8.11.1'
       - name: Decode pinned signing keystore
+        id: signing
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
+          if [[ -n "$KEYSTORE_B64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEY_PASSWORD" ]]; then
             KEYSTORE_FILE="${RUNNER_TEMP}/agy-bot-signing.p12"
             printf '%s' "$KEYSTORE_B64" | tr -d '\r\n\t ' | base64 --decode > "$KEYSTORE_FILE"
             chmod 600 "$KEYSTORE_FILE"
             echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "variant=release" >> "$GITHUB_OUTPUT"
+            echo "assemble=assembleRelease" >> "$GITHUB_OUTPUT"
             echo "Pinned PKCS12 signing keystore enabled."
           else
-            echo "ANDROID_KEYSTORE_BASE64 not set; falling back to default debug keystore."
+            echo "variant=debug" >> "$GITHUB_OUTPUT"
+            echo "assemble=assembleDebug" >> "$GITHUB_OUTPUT"
+            echo "Pinned signing secrets incomplete; using the default debug keystore."
           fi
-      - name: Test and assemble debug APK
+      - name: Test and assemble APK
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle -p android testDebugUnitTest assembleDebug --stacktrace
+          ASSEMBLE_TASK: ${{ steps.signing.outputs.assemble }}
+        run: gradle -p android testDebugUnitTest "$ASSEMBLE_TASK" --stacktrace
       - name: Clean up temporary keystore
         if: always()
         shell: bash
         run: rm -f "${RUNNER_TEMP}/agy-bot-signing.p12"
       - uses: actions/upload-artifact@v4
         with:
-          name: agy-android-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: agy-android-${{ steps.signing.outputs.variant }}-apk
+          path: android/app/build/outputs/apk/${{ steps.signing.outputs.variant }}/app-${{ steps.signing.outputs.variant }}.apk
           if-no-files-found: error
           retention-days: 14

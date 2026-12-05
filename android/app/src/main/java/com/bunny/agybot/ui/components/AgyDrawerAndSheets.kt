@@ -9,6 +9,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -33,12 +35,17 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PushPin
@@ -46,6 +53,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -80,7 +88,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -96,10 +106,14 @@ import com.bunny.agybot.data.model.ConnectionStatus
 import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.data.model.HealthResult
+import com.bunny.agybot.data.model.LocalLlmPreset
+import com.bunny.agybot.data.model.LocalLlmSettings
+import com.bunny.agybot.data.model.LocalModelOption
 import com.bunny.agybot.data.model.NotificationSettings
 import com.bunny.agybot.data.model.ServerConfig
 import com.bunny.agybot.data.model.ThemeMode
 import com.bunny.agybot.ui.theme.LocalAgyColors
+import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -109,6 +123,14 @@ private val FALLBACK_MODELS = listOf(
     AcpModelOption("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", "超高深度分析"),
     AcpModelOption("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", "快速均衡"),
     AcpModelOption("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", "轻量极速"),
+)
+
+private val FALLBACK_LOCAL_PRESETS = listOf(
+    LocalLlmPreset("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
+    LocalLlmPreset("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
+    LocalLlmPreset("ollama", "Ollama", "http://127.0.0.1:11434/v1"),
+    LocalLlmPreset("lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
+    LocalLlmPreset("custom", "自定义", ""),
 )
 
 private fun isConversationToday(conv: Conversation, today: LocalDate): Boolean {
@@ -126,23 +148,40 @@ private fun isConversationToday(conv: Conversation, today: LocalDate): Boolean {
 fun AgyDrawerContent(
     entities: List<Entity>,
     conversations: List<Conversation>,
+    remoteSearchResults: List<Conversation>?,
+    isSearchingRemote: Boolean,
+    activeRunsCount: Int,
     activeConversationId: String,
     activeEntityId: String?,
     serverConfig: ServerConfig,
     connectionStatus: ConnectionStatus,
     avatarUrlBuilder: (String) -> String,
+    onSearchRemote: (String) -> Unit,
     onSelectConversation: (String) -> Unit,
     onCreateNewConversation: (entityId: String?) -> Unit,
     onRenameConversation: (Conversation) -> Unit,
     onTogglePinConversation: (String) -> Unit,
     onRequestDeleteConversation: (Conversation) -> Unit,
     onOpenCreateBot: () -> Unit,
+    onOpenCreateGroup: () -> Unit,
+    onOpenRecentRuns: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = LocalAgyColors.current
     val haptic = LocalHapticFeedback.current
     var query by remember { mutableStateOf("") }
     var selectedEntityFilter by remember { mutableStateOf<String?>(null) }
+    var createMenuOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(query) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            onSearchRemote("")
+        } else {
+            delay(300)
+            onSearchRemote(trimmed)
+        }
+    }
 
     val entitiesById = remember(entities) { entities.associateBy { it.id } }
 
@@ -166,12 +205,30 @@ fun AgyDrawerContent(
         }
     }
 
-    val filteredConversations = remember(effectiveConversations, entitiesById, query, selectedEntityFilter) {
+    val filteredConversations = remember(effectiveConversations, remoteSearchResults, entitiesById, query, selectedEntityFilter) {
         val q = query.trim()
-        effectiveConversations.filter { conv ->
+        val sourceList = if (q.isNotEmpty() && remoteSearchResults != null) {
+            // Merge remote full-text search hits with local matches (deduped by id)
+            val seen = LinkedHashMap<String, Conversation>()
+            remoteSearchResults.forEach { seen[it.id] = it }
+            effectiveConversations.forEach { conv ->
+                val entityName = entitiesById[conv.entityId]?.name.orEmpty()
+                if (conv.title.contains(q, ignoreCase = true) ||
+                    conv.lastPreview.contains(q, ignoreCase = true) ||
+                    entityName.contains(q, ignoreCase = true)
+                ) {
+                    seen.putIfAbsent(conv.id, conv)
+                }
+            }
+            seen.values.toList()
+        } else {
+            effectiveConversations
+        }
+
+        sourceList.filter { conv ->
             val entityMatch = selectedEntityFilter == null || conv.entityId == selectedEntityFilter
             if (!entityMatch) return@filter false
-            if (q.isEmpty()) return@filter true
+            if (q.isEmpty() || remoteSearchResults != null) return@filter true
             val entityName = entitiesById[conv.entityId]?.name.orEmpty()
             conv.title.contains(q, ignoreCase = true) ||
                 conv.lastPreview.contains(q, ignoreCase = true) ||
@@ -218,24 +275,63 @@ fun AgyDrawerContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.chipBg)
-                            .border(1.dp, colors.border, CircleShape)
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onOpenCreateBot()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.SmartToy,
-                            contentDescription = "新建专员助手",
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(16.dp),
-                        )
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(colors.chipBg)
+                                .border(1.dp, colors.border, CircleShape)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    createMenuOpen = true
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SmartToy,
+                                contentDescription = "新建助手或群聊",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = createMenuOpen,
+                            onDismissRequest = { createMenuOpen = false },
+                            containerColor = colors.surfaceElevated,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("新建专员助手", color = colors.textPrimary) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SmartToy,
+                                        contentDescription = null,
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                },
+                                onClick = {
+                                    createMenuOpen = false
+                                    onOpenCreateBot()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("新建协作群聊", color = colors.textPrimary) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Groups,
+                                        contentDescription = null,
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                },
+                                onClick = {
+                                    createMenuOpen = false
+                                    onOpenCreateGroup()
+                                },
+                            )
+                        }
                     }
 
                     Row(
@@ -301,7 +397,13 @@ fun AgyDrawerContent(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                if (query.isNotEmpty()) {
+                if (isSearchingRemote) {
+                    CircularProgressIndicator(
+                        strokeWidth = 1.6.dp,
+                        color = colors.textMuted,
+                        modifier = Modifier.size(14.dp),
+                    )
+                } else if (query.isNotEmpty()) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "清除",
@@ -422,7 +524,64 @@ fun AgyDrawerContent(
                 }
             }
 
-            HorizontalDivider(color = colors.borderSubtle, modifier = Modifier.padding(vertical = 10.dp))
+            HorizontalDivider(color = colors.borderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+
+            // Task Center shortcut row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(colors.chipBg.copy(alpha = 0.7f))
+                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(13.dp))
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onOpenRecentRuns()
+                    }
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = if (activeRunsCount > 0) colors.statusWorking else colors.textSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "任务中心",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.textPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (activeRunsCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.statusWorking.copy(alpha = 0.18f))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "$activeRunsCount 运行中",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.statusWorking,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "近期记录",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textMuted,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
 
             val statusColor = when (connectionStatus) {
                 ConnectionStatus.CONNECTED -> colors.statusOnline
@@ -704,7 +863,9 @@ fun ModelAndThreadSheet(
     activeEntity: Entity?,
     activeConversation: Conversation?,
     acpModels: List<AcpModelOption>,
+    localModels: List<LocalModelOption>,
     onSwitchModel: (String) -> Unit,
+    onOpenEditBot: ((Entity) -> Unit)?,
     onRenameConversation: () -> Unit,
     onTogglePinConversation: () -> Unit,
     onResetSession: () -> Unit,
@@ -716,8 +877,15 @@ fun ModelAndThreadSheet(
     val colors = LocalAgyColors.current
     val haptic = LocalHapticFeedback.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val models = remember(acpModels) {
-        if (acpModels.isNotEmpty()) acpModels else FALLBACK_MODELS
+    val isLocalEngine = activeEntity?.engine == "local"
+    val models = remember(acpModels, localModels, isLocalEngine) {
+        if (isLocalEngine && localModels.isNotEmpty()) {
+            localModels.map { AcpModelOption(it.id, it.label.ifBlank { it.id }, "自定义 OpenAI 模型") }
+        } else if (acpModels.isNotEmpty()) {
+            acpModels
+        } else {
+            FALLBACK_MODELS
+        }
     }
 
     ModalBottomSheet(
@@ -792,9 +960,54 @@ fun ModelAndThreadSheet(
                 }
             }
 
+            if (activeEntity != null && activeEntity.kind != "group" && onOpenEditBot != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.surfaceElevated)
+                        .border(1.dp, colors.borderSubtle, RoundedCornerShape(14.dp))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onDismiss()
+                            onOpenEditBot(activeEntity)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "编辑助手档案、头像与推理引擎",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textPrimary,
+                        )
+                        val engineTag = if (activeEntity.engine == "local") "自定义 OpenAI" else "官方 ACP"
+                        val sandboxTag = if (activeEntity.sandbox) "沙箱已开启" else "直通模式"
+                        Text(
+                            text = "$engineTag · $sandboxTag",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textMuted,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
             if (activeEntity?.kind != "group") {
                 Text(
-                    text = "选择模型",
+                    text = if (isLocalEngine) "切换自定义模型" else "选择模型",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.textSecondary,
                 )
@@ -914,7 +1127,7 @@ fun ModelAndThreadSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ServerSettingsSheet(
     config: ServerConfig,
@@ -922,13 +1135,23 @@ fun ServerSettingsSheet(
     isTesting: Boolean,
     notificationSettings: NotificationSettings?,
     isSavingNotifications: Boolean,
+    localLlmSettings: LocalLlmSettings?,
+    localModels: List<LocalModelOption>,
+    isLoadingLocalLlm: Boolean,
+    isSavingLocalLlm: Boolean,
     onLoadNotificationSettings: () -> Unit,
+    onLoadLocalLlmSettings: () -> Unit,
     onTestConnection: (url: String, token: String) -> Unit,
     onSaveServer: (url: String, token: String, themeMode: ThemeMode) -> Unit,
+    onImportConnectConfig: (String) -> Boolean,
+    onExportConnectUri: () -> String,
+    onSaveLocalLlmSettings: (preset: String?, baseUrl: String, apiKey: String?) -> Unit,
     onSaveNotifications: (ntfyUrl: String?, barkUrl: String?, webhookUrl: String?, minRunMs: Long?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalAgyColors.current
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -936,6 +1159,12 @@ fun ServerSettingsSheet(
     var token by remember(config.apiToken) { mutableStateOf(config.apiToken) }
     var selectedTheme by remember(config.themeMode) { mutableStateOf(config.themeMode) }
     var showToken by remember { mutableStateOf(false) }
+    var configSyncHint by remember { mutableStateOf<String?>(null) }
+
+    var llmPreset by remember(localLlmSettings?.preset) { mutableStateOf(localLlmSettings?.preset.orEmpty().ifBlank { "custom" }) }
+    var llmBaseUrl by remember(localLlmSettings?.baseUrl) { mutableStateOf(localLlmSettings?.baseUrl.orEmpty()) }
+    var llmApiKey by remember { mutableStateOf("") }
+    var showLlmKey by remember { mutableStateOf(false) }
 
     var ntfyUrl by remember(notificationSettings?.ntfyUrl) { mutableStateOf(notificationSettings?.ntfyUrl.orEmpty()) }
     var barkUrl by remember(notificationSettings?.barkUrl) { mutableStateOf(notificationSettings?.barkUrl.orEmpty()) }
@@ -945,8 +1174,9 @@ fun ServerSettingsSheet(
     }
 
     LaunchedEffect(selectedTab) {
-        if (selectedTab == 1) {
-            onLoadNotificationSettings()
+        when (selectedTab) {
+            1 -> onLoadLocalLlmSettings()
+            2 -> onLoadNotificationSettings()
         }
     }
 
@@ -973,260 +1203,504 @@ fun ServerSettingsSheet(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 SettingsTabPill(
-                    label = "连接与外观",
+                    label = "连接",
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     modifier = Modifier.weight(1f),
                 )
                 SettingsTabPill(
-                    label = "后台推送",
+                    label = "模型源",
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     modifier = Modifier.weight(1f),
                 )
+                SettingsTabPill(
+                    label = "推送",
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    modifier = Modifier.weight(1f),
+                )
             }
 
-            if (selectedTab == 0) {
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    label = { Text("服务器地址 (Tailscale 或本机)") },
-                    placeholder = { Text("https://debian.tail1551c9.ts.net:8790") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    PresetChip(
-                        label = "本机 USB ADB",
-                        onClick = { url = "http://127.0.0.1:8790" },
+            when (selectedTab) {
+                0 -> {
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("服务器地址 (新加坡直连 / 本机)") },
+                        placeholder = { Text("https://agy.xn--fhqx9kn7ezrcw49ankq.online") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                    PresetChip(
-                        label = "J1900 Tailscale",
-                        onClick = { url = "https://debian.tail1551c9.ts.net:8790" },
-                    )
-                }
 
-                Text(
-                    text = "USB 调试需电脑执行 adb reverse tcp:8790 tcp:8790；远程访问请开启手机 Tailscale。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textMuted,
-                )
-
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { token = it },
-                    label = { Text("API Token（可选，对应 AGY_BOT_API_TOKEN）") },
-                    singleLine = true,
-                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showToken = !showToken }) {
-                            Icon(
-                                imageVector = if (showToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = "显示或隐藏 Token",
-                            )
-                        }
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (healthResult != null) {
-                    val ok = healthResult.ok
                     Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (ok) colors.surfaceElevated else colors.errorBg)
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        PresetChip(
+                            label = "新加坡直连",
+                            onClick = { url = "https://agy.xn--fhqx9kn7ezrcw49ankq.online" },
+                        )
+                        PresetChip(
+                            label = "本机 USB ADB",
+                            onClick = { url = "http://127.0.0.1:8790" },
+                        )
+                        PresetChip(
+                            label = "J1900 Tailscale",
+                            onClick = { url = "https://debian.tail1551c9.ts.net:8790" },
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = token,
+                        onValueChange = { token = it },
+                        label = { Text("API Token（对应 AGY_BOT_API_TOKEN）") },
+                        singleLine = true,
+                        visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showToken = !showToken }) {
+                                Icon(
+                                    imageVector = if (showToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "显示或隐藏 Token",
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    // One-tap clipboard config import / export
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.chipBg)
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val clipText = clipboard.getText()?.text.orEmpty()
+                                    if (clipText.isBlank()) {
+                                        configSyncHint = "剪贴板为空"
+                                    } else if (onImportConnectConfig(clipText)) {
+                                        configSyncHint = "已从剪贴板导入并重连"
+                                        onDismiss()
+                                    } else {
+                                        configSyncHint = "剪贴板不是有效的 agybot:// 或服务器配置"
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "剪贴板一键导入",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textPrimary,
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.chipBg)
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val exported = onExportConnectUri()
+                                    if (exported.isNotBlank()) {
+                                        clipboard.setText(AnnotatedString(exported))
+                                        configSyncHint = "已复制 agybot:// 分享串到剪贴板"
+                                    } else {
+                                        configSyncHint = "请先保存有效服务器地址"
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "复制分享配置串",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    }
+
+                    if (!configSyncHint.isNullOrBlank()) {
+                        Text(
+                            text = configSyncHint!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                        )
+                    }
+
+                    if (healthResult != null) {
+                        val ok = healthResult.ok
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (ok) colors.surfaceElevated else colors.errorBg)
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(if (ok) colors.statusOnline else colors.statusError)
+                            )
+                            Text(
+                                text = if (ok) {
+                                    "连接成功 · ${healthResult.latencyMs}ms" +
+                                        if (healthResult.authRequired) " · 已启用 Token 校验" else ""
+                                } else {
+                                    healthResult.error ?: "无法连接到服务端"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (ok) colors.statusOnline else colors.statusError,
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "主题风格",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ThemeChoicePill(
+                            label = "深色",
+                            icon = Icons.Rounded.DarkMode,
+                            selected = selectedTheme == ThemeMode.DARK,
+                            onClick = { selectedTheme = ThemeMode.DARK },
+                            modifier = Modifier.weight(1f),
+                        )
+                        ThemeChoicePill(
+                            label = "浅色",
+                            icon = Icons.Rounded.LightMode,
+                            selected = selectedTheme == ThemeMode.LIGHT,
+                            onClick = { selectedTheme = ThemeMode.LIGHT },
+                            modifier = Modifier.weight(1f),
+                        )
+                        ThemeChoicePill(
+                            label = "跟随系统",
+                            icon = Icons.Rounded.BrightnessAuto,
+                            selected = selectedTheme == ThemeMode.SYSTEM,
+                            onClick = { selectedTheme = ThemeMode.SYSTEM },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onTestConnection(url, token) },
+                            enabled = !isTesting && url.isNotBlank(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (isTesting) {
+                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text("测试连接", color = colors.textPrimary)
+                        }
+
+                        Button(
+                            onClick = {
+                                onSaveServer(url, token, selectedTheme)
+                                onDismiss()
+                            },
+                            enabled = url.isNotBlank(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accent,
+                                contentColor = colors.onAccent,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("保存并重连")
+                        }
+                    }
+                }
+
+                1 -> {
+                    Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (ok) colors.statusOnline else colors.statusError)
+                        Icon(
+                            imageVector = Icons.Rounded.Memory,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = if (ok) {
-                                "连接成功 · ${healthResult.latencyMs}ms" +
-                                    if (healthResult.authRequired) " · 已启用 Token 校验" else ""
-                            } else {
-                                healthResult.error ?: "无法连接到服务端"
-                            },
+                            text = "接入 DeepSeek / OpenRouter / Ollama / LM Studio 等 OpenAI 兼容模型源",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (ok) colors.statusOnline else colors.statusError,
+                            color = colors.textSecondary,
                         )
                     }
-                }
 
-                Text(
-                    text = "主题风格",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.textSecondary,
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ThemeChoicePill(
-                        label = "深色",
-                        icon = Icons.Rounded.DarkMode,
-                        selected = selectedTheme == ThemeMode.DARK,
-                        onClick = { selectedTheme = ThemeMode.DARK },
-                        modifier = Modifier.weight(1f),
-                    )
-                    ThemeChoicePill(
-                        label = "浅色",
-                        icon = Icons.Rounded.LightMode,
-                        selected = selectedTheme == ThemeMode.LIGHT,
-                        onClick = { selectedTheme = ThemeMode.LIGHT },
-                        modifier = Modifier.weight(1f),
-                    )
-                    ThemeChoicePill(
-                        label = "跟随系统",
-                        icon = Icons.Rounded.BrightnessAuto,
-                        selected = selectedTheme == ThemeMode.SYSTEM,
-                        onClick = { selectedTheme = ThemeMode.SYSTEM },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { onTestConnection(url, token) },
-                        enabled = !isTesting && url.isNotBlank(),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f),
+                    val presets = localLlmSettings?.presets?.takeIf { it.isNotEmpty() } ?: FALLBACK_LOCAL_PRESETS
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (isTesting) {
-                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
+                        presets.forEach { preset ->
+                            val selected = llmPreset.equals(preset.id, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selected) colors.accent else colors.chipBg)
+                                    .border(
+                                        1.dp,
+                                        if (selected) colors.accent else colors.borderSubtle,
+                                        RoundedCornerShape(999.dp),
+                                    )
+                                    .clickable {
+                                        llmPreset = preset.id
+                                        if (preset.defaultUrl.isNotBlank()) {
+                                            llmBaseUrl = preset.defaultUrl
+                                        }
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = preset.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (selected) colors.onAccent else colors.textSecondary,
+                                )
+                            }
                         }
-                        Text("测试连接", color = colors.textPrimary)
                     }
+
+                    OutlinedTextField(
+                        value = llmBaseUrl,
+                        onValueChange = { llmBaseUrl = it },
+                        label = { Text("OpenAI 兼容 Base URL") },
+                        placeholder = { Text("https://api.deepseek.com/v1") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = llmApiKey,
+                        onValueChange = { llmApiKey = it },
+                        label = { Text("API Key（本地 Ollama/LM Studio 可留空）") },
+                        placeholder = {
+                            Text(
+                                if (localLlmSettings?.hasApiKey == true) {
+                                    "已保存 (${localLlmSettings.apiKeyMasked.ifBlank { "****" }})，留空保持不变"
+                                } else {
+                                    "sk-..."
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showLlmKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showLlmKey = !showLlmKey }) {
+                                Icon(
+                                    imageVector = if (showLlmKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "显示或隐藏 Key",
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
 
                     Button(
                         onClick = {
-                            onSaveServer(url, token, selectedTheme)
-                            onDismiss()
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSaveLocalLlmSettings(
+                                llmPreset.ifBlank { null },
+                                llmBaseUrl.trim(),
+                                llmApiKey.trim().ifBlank { null },
+                            )
                         },
-                        enabled = url.isNotBlank(),
+                        enabled = !isSavingLocalLlm && llmBaseUrl.isNotBlank(),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accent,
                             contentColor = colors.onAccent,
                         ),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("保存并重连")
+                        if (isSavingLocalLlm || isLoadingLocalLlm) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.onAccent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text("保存并拉取可用模型")
+                    }
+
+                    if (localModels.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "已发现 ${localModels.size} 个可用模型（可在「编辑助手档案」切换使用）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.statusOnline,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                localModels.take(12).forEach { m ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(colors.surfaceElevated)
+                                            .border(1.dp, colors.borderSubtle, RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = m.label.ifBlank { m.id },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = colors.textSecondary,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.NotificationsActive,
-                        contentDescription = null,
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = "长任务完成、出错或等待权限审批时自动推送到手机",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                    )
-                }
 
-                OutlinedTextField(
-                    value = ntfyUrl,
-                    onValueChange = { ntfyUrl = it },
-                    label = { Text("ntfy 主题 URL（Android 推荐）") },
-                    placeholder = { Text("https://ntfy.sh/your-private-topic") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = barkUrl,
-                    onValueChange = { barkUrl = it },
-                    label = { Text("Bark URL（可选）") },
-                    placeholder = { Text("https://api.day.app/your-key") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = webhookUrl,
-                    onValueChange = { webhookUrl = it },
-                    label = { Text("通用 Webhook URL（可选）") },
-                    placeholder = { Text("https://example.com/hook") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = minRunSec,
-                    onValueChange = { raw -> minRunSec = raw.filter { it.isDigit() }.take(4) },
-                    label = { Text("完成通知最小时长（秒）") },
-                    placeholder = { Text("8") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                val hasEnvSecrets = !notificationSettings?.ntfyToken.isNullOrBlank() ||
-                    !notificationSettings?.webhookSecret.isNullOrBlank()
-                if (hasEnvSecrets) {
-                    Text(
-                        text = "已检测到服务端环境变量凭据（AGY_BOT_NTFY_TOKEN / WEBHOOK_SECRET），将自动随推送携带。",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.statusOnline,
-                    )
-                }
-
-                Button(
-                    onClick = {
-                        val secs = minRunSec.toLongOrNull()?.coerceAtLeast(0L) ?: 8L
-                        onSaveNotifications(
-                            ntfyUrl.trim(),
-                            barkUrl.trim(),
-                            webhookUrl.trim(),
-                            secs * 1000L,
+                else -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsActive,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp),
                         )
-                    },
-                    enabled = !isSavingNotifications,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accent,
-                        contentColor = colors.onAccent,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    if (isSavingNotifications) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            color = colors.onAccent,
-                            modifier = Modifier.size(16.dp),
+                        Text(
+                            text = "长任务完成、出错或等待权限审批时自动推送到手机",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
                         )
-                        Spacer(Modifier.width(8.dp))
                     }
-                    Text("保存推送配置")
+
+                    OutlinedTextField(
+                        value = ntfyUrl,
+                        onValueChange = { ntfyUrl = it },
+                        label = { Text("ntfy 主题 URL（Android 推荐）") },
+                        placeholder = { Text("https://ntfy.sh/your-private-topic") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = barkUrl,
+                        onValueChange = { barkUrl = it },
+                        label = { Text("Bark URL（可选）") },
+                        placeholder = { Text("https://api.day.app/your-key") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = webhookUrl,
+                        onValueChange = { webhookUrl = it },
+                        label = { Text("通用 Webhook URL（可选）") },
+                        placeholder = { Text("https://example.com/hook") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = minRunSec,
+                        onValueChange = { raw -> minRunSec = raw.filter { it.isDigit() }.take(4) },
+                        label = { Text("完成通知最小时长（秒）") },
+                        placeholder = { Text("8") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    val hasEnvSecrets = !notificationSettings?.ntfyToken.isNullOrBlank() ||
+                        !notificationSettings?.webhookSecret.isNullOrBlank()
+                    if (hasEnvSecrets) {
+                        Text(
+                            text = "已检测到服务端环境变量凭据（AGY_BOT_NTFY_TOKEN / WEBHOOK_SECRET），将自动随推送携带。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.statusOnline,
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            val secs = minRunSec.toLongOrNull()?.coerceAtLeast(0L) ?: 8L
+                            onSaveNotifications(
+                                ntfyUrl.trim(),
+                                barkUrl.trim(),
+                                webhookUrl.trim(),
+                                secs * 1000L,
+                            )
+                        },
+                        enabled = !isSavingNotifications,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.onAccent,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (isSavingNotifications) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.onAccent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text("保存推送配置")
+                    }
                 }
             }
 

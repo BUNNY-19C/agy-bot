@@ -6,9 +6,12 @@ import com.bunny.agybot.data.model.ConnectionStatus
 import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.data.model.HealthResult
+import com.bunny.agybot.data.model.LocalLlmSettings
+import com.bunny.agybot.data.model.LocalModelOption
 import com.bunny.agybot.data.model.MessageAttachment
 import com.bunny.agybot.data.model.NotificationSettings
 import com.bunny.agybot.data.model.PermissionRequest
+import com.bunny.agybot.data.model.RecentRunRecord
 import com.bunny.agybot.data.model.RunStatusEvent
 import com.bunny.agybot.data.model.ServerConfig
 
@@ -40,6 +43,15 @@ data class ChatUiState(
     val isLoadingMoreMessages: Boolean = false,
     val notificationSettings: NotificationSettings? = null,
     val isSavingNotifications: Boolean = false,
+    val localLlmSettings: LocalLlmSettings? = null,
+    val localModels: List<LocalModelOption> = emptyList(),
+    val isLoadingLocalLlm: Boolean = false,
+    val isSavingLocalLlm: Boolean = false,
+    val recentRuns: List<RecentRunRecord> = emptyList(),
+    val isLoadingRecentRuns: Boolean = false,
+    val remoteSearchResults: List<Conversation>? = null,
+    val isSearchingRemote: Boolean = false,
+    val isSavingBot: Boolean = false,
 ) {
     val activeConversation: Conversation? get() = conversations.firstOrNull { it.id == activeConversationId }
     val activeEntity: Entity? get() = activeConversation?.entityId?.let { id -> entities.firstOrNull { it.id == id } }

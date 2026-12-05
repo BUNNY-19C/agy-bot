@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -46,6 +48,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -70,6 +74,7 @@ fun FloatingComposer(
     onTextChange: (String) -> Unit,
     onSend: () -> Unit,
     onCancelRun: () -> Unit,
+    onVoiceInput: () -> Unit,
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -82,221 +87,263 @@ fun FloatingComposer(
     var isFocused by remember { mutableStateOf(false) }
 
     val canSend = (text.isNotBlank() || attachments.isNotEmpty()) && !isUploading && !isSending
+    val showVoice = !isRunning && !isSending && text.isBlank() && attachments.isEmpty() && !isUploading
     val borderColor by animateColorAsState(
         targetValue = if (isFocused) colors.textMuted else colors.border,
         label = "composer_border",
     )
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(colors.canvas)
-            .navigationBarsPadding()
-            .imePadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        AnimatedVisibility(visible = attachments.isNotEmpty() || isUploading) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                attachments.forEach { att ->
-                    ComposerAttachmentChip(
-                        attachment = att,
-                        mediaUrlBuilder = mediaUrlBuilder,
-                        onRemove = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onRemoveAttachment(att.id)
-                        },
+    Column(modifier = modifier.fillMaxWidth()) {
+        // Subtle fade edge so scrolling conversation melts cleanly into the floating composer
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(14.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, colors.canvas),
                     )
-                }
-                if (isUploading) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.surfaceElevated)
-                            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            color = colors.textSecondary,
-                            modifier = Modifier.size(14.dp),
+                ),
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.canvas)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AnimatedVisibility(visible = attachments.isNotEmpty() || isUploading) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    attachments.forEach { att ->
+                        ComposerAttachmentChip(
+                            attachment = att,
+                            mediaUrlBuilder = mediaUrlBuilder,
+                            onRemove = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onRemoveAttachment(att.id)
+                            },
                         )
-                        Text(
-                            text = "上传中…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary,
-                        )
+                    }
+                    if (isUploading) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.surfaceElevated)
+                                .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.textSecondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "上传中…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        // Grok / ChatGPT floating rounded capsule with tactile focus border
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(28.dp))
-                .background(colors.surfaceElevated)
-                .border(1.dp, borderColor, RoundedCornerShape(28.dp))
-                .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box {
+            // Grok / ChatGPT floating rounded capsule with tactile focus ring & voice/send morphing
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(colors.surfaceElevated)
+                    .border(1.dp, borderColor, RoundedCornerShape(28.dp))
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(colors.chipBg.copy(alpha = 0.65f))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                attachMenuOpen = true
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "添加附件",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = attachMenuOpen,
+                        onDismissRequest = { attachMenuOpen = false },
+                        containerColor = colors.surfaceElevated,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("相册图片", color = colors.textPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    tint = colors.textSecondary,
+                                )
+                            },
+                            onClick = {
+                                attachMenuOpen = false
+                                onPickImage()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("本地文件", color = colors.textPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AttachFile,
+                                    contentDescription = null,
+                                    tint = colors.textSecondary,
+                                )
+                            },
+                            onClick = {
+                                attachMenuOpen = false
+                                onPickFile()
+                            },
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 24.dp, max = 148.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (text.isEmpty()) {
+                            Text(
+                                text = placeholder,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = text,
+                            onValueChange = onTextChange,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
+                            cursorBrush = SolidColor(colors.accent),
+                            maxLines = 6,
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { isFocused = it.isFocused },
+                        )
+                    }
+                    if (text.length >= 200) {
+                        Text(
+                            text = "${text.length} 字",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textMuted,
+                        )
+                    }
+                }
+
+                val actionState = when {
+                    isRunning -> 0
+                    isSending -> 1
+                    showVoice -> 2
+                    else -> 3
+                }
+                val buttonBg by animateColorAsState(
+                    targetValue = when {
+                        isRunning || canSend -> colors.accent
+                        showVoice -> colors.chipBg
+                        else -> colors.chipBg
+                    },
+                    label = "composer_btn_bg",
+                )
+                val buttonFg by animateColorAsState(
+                    targetValue = when {
+                        isRunning || canSend -> colors.onAccent
+                        showVoice -> colors.textPrimary
+                        else -> colors.textMuted
+                    },
+                    label = "composer_btn_fg",
+                )
+
                 Box(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(CircleShape)
-                        .clickable {
+                        .background(buttonBg)
+                        .then(
+                            if (showVoice) {
+                                Modifier.border(1.dp, colors.border, CircleShape)
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clickable(enabled = isRunning || canSend || showVoice) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            attachMenuOpen = true
+                            when {
+                                isRunning -> onCancelRun()
+                                showVoice -> {
+                                    keyboard?.hide()
+                                    onVoiceInput()
+                                }
+                                else -> {
+                                    keyboard?.hide()
+                                    onSend()
+                                }
+                            }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = "添加附件",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = attachMenuOpen,
-                    onDismissRequest = { attachMenuOpen = false },
-                    containerColor = colors.surfaceElevated,
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("相册图片", color = colors.textPrimary) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Image,
-                                contentDescription = null,
-                                tint = colors.textSecondary,
+                    AnimatedContent(targetState = actionState, label = "composer_action") { state ->
+                        when (state) {
+                            0 -> Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = "停止生成",
+                                tint = buttonFg,
+                                modifier = Modifier.size(18.dp),
                             )
-                        },
-                        onClick = {
-                            attachMenuOpen = false
-                            onPickImage()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("本地文件", color = colors.textPrimary) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.AttachFile,
-                                contentDescription = null,
-                                tint = colors.textSecondary,
+                            1 -> CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.textSecondary,
+                                modifier = Modifier.size(16.dp),
                             )
-                        },
-                        onClick = {
-                            attachMenuOpen = false
-                            onPickFile()
-                        },
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 24.dp, max = 148.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (text.isEmpty()) {
-                        Text(
-                            text = placeholder,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = colors.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = text,
-                        onValueChange = onTextChange,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
-                        cursorBrush = SolidColor(colors.accent),
-                        maxLines = 6,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { isFocused = it.isFocused },
-                    )
-                }
-                if (text.length >= 200) {
-                    Text(
-                        text = "${text.length} 字",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textMuted,
-                    )
-                }
-            }
-
-            val actionState = when {
-                isRunning -> 0
-                isSending -> 1
-                else -> 2
-            }
-            val buttonBg = when {
-                isRunning -> colors.accent
-                canSend -> colors.accent
-                else -> colors.chipBg
-            }
-            val buttonFg = when {
-                isRunning || canSend -> colors.onAccent
-                else -> colors.textMuted
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(buttonBg)
-                    .clickable(enabled = isRunning || canSend) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (isRunning) {
-                            onCancelRun()
-                        } else {
-                            keyboard?.hide()
-                            onSend()
+                            2 -> Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = "语音输入",
+                                tint = buttonFg,
+                                modifier = Modifier.size(19.dp),
+                            )
+                            else -> Icon(
+                                imageVector = Icons.Rounded.ArrowUpward,
+                                contentDescription = "发送",
+                                tint = buttonFg,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                AnimatedContent(targetState = actionState, label = "composer_action") { state ->
-                    when (state) {
-                        0 -> Icon(
-                            imageVector = Icons.Rounded.Stop,
-                            contentDescription = "停止生成",
-                            tint = buttonFg,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        1 -> CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            color = colors.textSecondary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        else -> Icon(
-                            imageVector = Icons.Rounded.ArrowUpward,
-                            contentDescription = "发送",
-                            tint = buttonFg,
-                            modifier = Modifier.size(20.dp),
-                        )
                     }
                 }
             }

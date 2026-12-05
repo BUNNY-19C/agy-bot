@@ -13,6 +13,7 @@ data class ServerConfig(
     val language: String = "zh",
 )
 
+@Serializable
 data class Entity(
     val id: String,
     val kind: String = "bot",
@@ -40,6 +41,7 @@ data class Entity(
     val createdAt: String = "",
 )
 
+@Serializable
 data class Conversation(
     val id: String,
     val entityId: String,
@@ -78,6 +80,29 @@ data class NotificationSettings(
     val minRunMs: Long = 8000L,
 )
 
+data class LocalLlmPreset(val id: String, val label: String, val defaultUrl: String)
+
+data class LocalLlmSettings(
+    val preset: String = "custom",
+    val baseUrl: String = "",
+    val hasApiKey: Boolean = false,
+    val apiKeyMasked: String = "",
+    val presets: List<LocalLlmPreset> = emptyList(),
+)
+
+data class LocalModelOption(val id: String, val label: String = id)
+
+data class RecentRunRecord(
+    val id: String,
+    val threadId: String,
+    val botId: String? = null,
+    val status: String = "",
+    val summary: String = "",
+    val error: String? = null,
+    val createdAt: String = "",
+    val updatedAt: String = "",
+)
+
 @Serializable
 data class MessageAttachment(
     val id: String = "",
@@ -89,6 +114,7 @@ data class MessageAttachment(
     val isText: Boolean = false,
 )
 
+@Serializable
 data class ToolCallItem(
     val id: String = "",
     val title: String = "",
@@ -98,12 +124,14 @@ data class ToolCallItem(
     val detail: String = "",
 )
 
+@Serializable
 data class TraceStep(
     val label: String = "",
     val done: Boolean = false,
     val active: Boolean = false,
 )
 
+@Serializable
 data class ReasoningMeta(
     val thinking: String = "",
     val label: String = "",
@@ -113,6 +141,7 @@ data class ReasoningMeta(
     val durationMs: Long? = null,
 )
 
+@Serializable
 data class MessageMeta(
     val attachments: List<MessageAttachment> = emptyList(),
     val reasoning: ReasoningMeta? = null,
@@ -123,6 +152,7 @@ data class MessageMeta(
     val rawJson: String? = null,
 )
 
+@Serializable
 data class ChatMessage(
     val id: String = "",
     val threadId: String = "",
@@ -134,6 +164,9 @@ data class ChatMessage(
     val time: String = "",
     val createdAt: String = "",
 )
+
+internal const val OPTIMISTIC_MESSAGE_PREFIX = "optimistic_"
+internal val ChatMessage.isOptimisticMessage: Boolean get() = id.startsWith(OPTIMISTIC_MESSAGE_PREFIX)
 
 data class MessagePage(
     val conversationId: String,
@@ -187,6 +220,7 @@ data class PermissionRequest(
     val createdAt: Long = 0L,
 )
 
+@Serializable
 data class AcpModelOption(val id: String, val label: String, val description: String = "")
 
 data class HealthResult(

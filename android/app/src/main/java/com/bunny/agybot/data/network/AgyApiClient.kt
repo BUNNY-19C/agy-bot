@@ -6,9 +6,12 @@ import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.DeleteConversationResult
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.data.model.HealthResult
+import com.bunny.agybot.data.model.LocalLlmSettings
+import com.bunny.agybot.data.model.LocalModelOption
 import com.bunny.agybot.data.model.MessageAttachment
 import com.bunny.agybot.data.model.MessagePage
 import com.bunny.agybot.data.model.NotificationSettings
+import com.bunny.agybot.data.model.RecentRunRecord
 import com.bunny.agybot.data.model.ServerConfig
 import com.bunny.agybot.data.model.toDefaultConversation
 import com.bunny.agybot.data.network.AgyJsonParser.bool
@@ -70,7 +73,7 @@ fun normalizeBaseUrl(raw: String): String {
     return "$scheme://$clean"
 }
 
-private fun baseHttpUrl(raw: String): HttpUrl? = normalizeBaseUrl(raw).toHttpUrlOrNull()?.takeIf {
+internal fun baseHttpUrl(raw: String): HttpUrl? = normalizeBaseUrl(raw).toHttpUrlOrNull()?.takeIf {
     it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null
 }
 
@@ -327,9 +330,78 @@ class AgyApiClient(
     }
 
     suspend fun updateBotModel(config: ServerConfig, botId: String, modelId: String): Entity =
+        updateBot(config, botId, model = modelId)
+
+    suspend fun updateBot(
+        config: ServerConfig,
+        botId: String,
+        name: String? = null,
+        role: String? = null,
+        tone: String? = null,
+        engine: String? = null,
+        model: String? = null,
+        sandbox: Boolean? = null,
+    ): Entity =
         requireEntity(request(config, "bots", botId, method = "PATCH", payload = buildJsonObject {
-            put("model", modelId)
+            name?.let { put("name", it) }
+            role?.let { put("role", it) }
+            tone?.let { put("tone", it) }
+            engine?.let { put("engine", it) }
+            model?.let { put("model", it) }
+            sandbox?.let { put("sandbox", it) }
         }))
+
+    suspend fun uploadBotAvatar(config: ServerConfig, botId: String, mimeType: String, bytes: ByteArray): Entity =
+        withContext(Dispatchers.Default) {
+            require(bytes.size in 1..(1024 * 1024)) { "Avatar image must be between 1 byte and 1 MB" }
+            val type = mimeType.trim().lowercase().let { if (it == "image/jpg") "image/jpeg" else it }
+            require(type in setOf("image/png", "image/jpeg", "image/webp", "image/gif")) {
+                "Avatar image must be PNG, JPG, WebP, or GIF"
+            }
+            val encoded = Base64.getEncoder().encodeToString(bytes)
+            requireEntity(request(config, "bots", botId, "avatar", method = "POST", payload = buildJsonObject {
+                put("dataUrl", "data:$type;base64,$encoded")
+            }))
+        }
+
+    suspend fun createGroup(config: ServerConfig, name: String, members: List<String>, subtitle: String? = null): Entity =
+        requireEntity(request(config, "groups", method = "POST", payload = buildJsonObject {
+            put("name", name)
+            put("members", Json.encodeToJsonElement(members))
+            subtitle?.let { put("subtitle", it) }
+        }))
+
+    suspend fun fetchLocalLlmSettings(config: ServerConfig): LocalLlmSettings =
+        requireLocalLlmSettings(request(config, "settings", "local-llm"))
+
+    suspend fun updateLocalLlmSettings(
+        config: ServerConfig,
+        preset: String?,
+        baseUrl: String,
+        apiKey: String?,
+    ): LocalLlmSettings = updateLocalLlmSettingsAndModels(config, preset, baseUrl, apiKey).first
+
+    internal suspend fun updateLocalLlmSettingsAndModels(
+        config: ServerConfig,
+        preset: String?,
+        baseUrl: String,
+        apiKey: String?,
+    ): Pair<LocalLlmSettings, List<LocalModelOption>> {
+        val response = request(config, "settings", "local-llm", method = "PATCH", payload = buildJsonObject {
+            preset?.let { put("preset", it) }
+            if (baseUrl.isNotBlank()) put("baseUrl", baseUrl)
+            if (apiKey != null) {
+                if (apiKey.isBlank()) put("clearApiKey", true) else put("apiKey", apiKey)
+            }
+        })
+        return requireLocalLlmSettings(response) to AgyJsonParser.parseLocalModels(response["localLlm"])
+    }
+
+    suspend fun fetchLocalModels(config: ServerConfig): List<LocalModelOption> =
+        AgyJsonParser.parseLocalModels(request(config, "local", "models"))
+
+    suspend fun fetchRecentRuns(config: ServerConfig, limit: Int = 30): List<RecentRunRecord> =
+        AgyJsonParser.parseRecentRuns(request(config, "runs", "recent", query = mapOf("limit" to limit.toString())))
 
     suspend fun createBot(config: ServerConfig, name: String, role: String, model: String?): Entity =
         requireEntity(request(config, "bots", method = "POST", payload = buildJsonObject {
@@ -398,6 +470,9 @@ class AgyApiClient(
 
     private fun requireNotificationSettings(payload: JsonObject): NotificationSettings =
         AgyJsonParser.parseNotificationSettings(payload) ?: throw IOException("Server returned invalid notification settings")
+
+    private fun requireLocalLlmSettings(payload: JsonObject): LocalLlmSettings =
+        AgyJsonParser.parseLocalLlmSettings(payload) ?: throw IOException("Server returned invalid local LLM settings")
 
     private suspend fun <T> withLegacyFallback(preferred: suspend () -> T, legacy: suspend () -> T): T =
         try {

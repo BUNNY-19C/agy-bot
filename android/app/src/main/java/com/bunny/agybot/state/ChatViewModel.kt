@@ -4,12 +4,16 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.bunny.agybot.data.cache.CachedSnapshot
+import com.bunny.agybot.data.cache.LocalSnapshotStore
 import com.bunny.agybot.data.model.BootstrapData
 import com.bunny.agybot.data.model.ChatMessage
 import com.bunny.agybot.data.model.ConnectionStatus
 import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.data.model.MessageAttachment
+import com.bunny.agybot.data.model.MessageMeta
+import com.bunny.agybot.data.model.OPTIMISTIC_MESSAGE_PREFIX
 import com.bunny.agybot.data.model.RunStatusEvent
 import com.bunny.agybot.data.model.ServerConfig
 import com.bunny.agybot.data.model.ThemeMode
@@ -19,19 +23,28 @@ import com.bunny.agybot.data.network.AgySseEvent
 import com.bunny.agybot.data.network.buildAvatarUrl
 import com.bunny.agybot.data.network.buildMediaUrl
 import com.bunny.agybot.data.network.normalizeBaseUrl
+import com.bunny.agybot.data.prefs.ConnectUriCodec
 import com.bunny.agybot.data.prefs.ServerPrefsStore
+import java.time.Instant
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -41,11 +54,15 @@ import kotlinx.coroutines.sync.withLock
 private val conversationOrder = compareByDescending<Conversation> { it.pinned }
     .thenByDescending { it.lastActivityAt }
     .thenByDescending { it.createdAt }
+private val messageClockFormat = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
-class ChatViewModel(
+class ChatViewModel internal constructor(
     private val prefs: ServerPrefsStore,
     private val api: AgyApiClient = AgyApiClient(),
+    private val snapshotStore: LocalSnapshotStore?,
 ) : ViewModel() {
+    constructor(prefs: ServerPrefsStore, api: AgyApiClient = AgyApiClient()) : this(prefs, api, null)
+
     private val state = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = state.asStateFlow()
 
@@ -62,18 +79,26 @@ class ChatViewModel(
     private val clientId = "android-" + UUID.randomUUID()
     private val settingsMutex = Mutex()
     private val notificationSettingsMutex = Mutex()
+    private val localLlmSettingsMutex = Mutex()
+    private val botMutationMutex = Mutex()
+    private var pendingBotMutations = 0
     private var serverSession = SupervisorJob(viewModelScope.coroutineContext[Job])
     private var connectionJob: Job? = null
     private var healthCheckJob: Job? = null
+    private var remoteSearchJob: Job? = null
+    private var snapshotScope: String? = null
     private var lastEventId: String? = null
     private var isV2 = false
 
     init {
         viewModelScope.launch {
+            val cached = async { snapshotStore?.load() }
             settingsMutex.withLock {
                 try {
-                    val config = prefs.config.first()
+                    val (config, scope) = prefs.configWithSnapshotScope.first()
+                    snapshotScope = scope
                     state.update { it.copy(serverConfig = config) }
+                    cached.await()?.takeIf { it.serverScope == scope }?.let(::restoreSnapshot)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -81,6 +106,34 @@ class ChatViewModel(
                 }
                 if (connectionJob == null) reconnect()
             }
+            snapshotStore?.let { store ->
+                state.map {
+                    CachedSnapshot(
+                        entities = it.entities,
+                        conversations = it.conversations,
+                        acpModels = it.acpModels,
+                        activeConversationId = it.activeConversationId,
+                        messagesByThread = it.messagesByThread,
+                        serverScope = snapshotScope,
+                    )
+                }.distinctUntilChanged().collectLatest {
+                    delay(1_500)
+                    store.save(it)
+                }
+            }
+        }
+    }
+
+    private fun restoreSnapshot(snapshot: CachedSnapshot) {
+        val selected = snapshot.activeConversationId
+        adoptInitialDraft(selected)
+        state.update {
+            it.copy(
+                entities = snapshot.entities,
+                conversations = snapshot.conversations,
+                acpModels = snapshot.acpModels,
+                messagesByThread = snapshot.messagesByThread,
+            ).selecting(selected)
         }
     }
 
@@ -113,7 +166,10 @@ class ChatViewModel(
     }
 
     fun selectConversation(conversationId: String) {
-        val conversation = state.value.conversations.firstOrNull { it.id == conversationId } ?: return
+        val current = state.value
+        val conversation = current.conversations.firstOrNull { it.id == conversationId }
+            ?: current.remoteSearchResults?.firstOrNull { it.id == conversationId }?.also(::upsertConversation)
+            ?: return
         state.update { it.selecting(conversationId) }
         markActiveRead(conversation, force = true)
         loadFirstPage(conversationId)
@@ -185,6 +241,18 @@ class ChatViewModel(
 
     fun updateComposerText(text: String) = updateDraft(state.value.activeConversationId) { it.copy(text = text) }
 
+    fun ingestSharedText(text: String) {
+        val shared = text.trim().takeIf(String::isNotEmpty) ?: return
+        updateDraft(state.value.activeConversationId) { draft ->
+            draft.copy(text = joinDraftText(draft.text, shared))
+        }
+        state.update { it.copy(snackbarMessage = "已填入分享内容") }
+    }
+
+    internal fun showSharedFileError(message: String) {
+        state.update { it.copy(snackbarMessage = message) }
+    }
+
     fun sendMessage() {
         val current = state.value
         if (current.isUploadingAttachment) return
@@ -200,21 +268,53 @@ class ChatViewModel(
         val conversation = current.activeConversation ?: return
         val threadId = conversation.id
         val session = serverSession
-        state.update { it.copy(isSending = true) }
+        val clientMsgId = UUID.randomUUID().toString()
+        val optimistic = ChatMessage(
+            id = OPTIMISTIC_MESSAGE_PREFIX + clientMsgId,
+            threadId = threadId,
+            role = "user",
+            type = "text",
+            text = cleanText,
+            meta = MessageMeta(attachments = attachments),
+            time = LocalTime.now().format(messageClockFormat),
+            createdAt = Instant.now().toString(),
+        )
+        state.update {
+            val messages = it.messagesByThread[threadId].orEmpty() + optimistic
+            it.copy(isSending = true, messagesByThread = it.messagesByThread + (threadId to messages))
+        }
+        if (consumeDraft) updateDraft(threadId) { Draft() }
         withServer("Could not send message") { config ->
             try {
-                val result = api.sendConversationMessage(config, threadId, cleanText, attachments)
-                result.conversation?.takeIf { result.cleared }?.let(::applyClearResult)
-                if (consumeDraft && stillHasConversation(conversation)) {
+                val result = api.sendConversationMessage(config, threadId, cleanText, attachments, clientMsgId)
+                if (stillHasConversation(conversation)) {
+                    result.conversation?.takeIf { result.cleared }?.let(::applyClearResult)
+                    val revision = state.value.conversations.firstOrNull { it.id == threadId }?.revision
+                    if (revision == conversation.revision) {
+                        result.userMessage?.let { updateMessage(threadId, it, optimisticId = optimistic.id) }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (consumeDraft && serverSession === session && stillHasConversation(conversation)) {
                     updateDraft(threadId) { draft ->
                         draft.copy(
-                            text = if (draft.text == text) "" else draft.text,
-                            attachments = draft.attachments.filterNot { it in attachments },
+                            text = if (draft.text.isEmpty() || text == draft.text) text else joinDraftText(text, draft.text),
+                            attachments = (attachments + draft.attachments).distinctBy { it.id.ifBlank { it.path } },
                         )
                     }
                 }
+                throw e
             } finally {
-                if (serverSession === session) state.update { it.copy(isSending = false) }
+                if (serverSession === session) state.update {
+                    val remaining = it.messagesByThread[threadId]?.filterNot { item -> item.id == optimistic.id }
+                    it.copy(
+                        isSending = false,
+                        messagesByThread = if (remaining == null) it.messagesByThread
+                        else it.messagesByThread + (threadId to remaining),
+                    )
+                }
             }
         }
     }
@@ -270,6 +370,112 @@ class ChatViewModel(
         withServer("Could not create bot") { api.createBot(it, name, role, model) }
     }
 
+    fun updateBotProfile(botId: String, name: String, role: String, tone: String, engine: String, model: String, sandbox: Boolean) {
+        saveBot("Could not update bot") {
+            api.updateBot(it, botId, name, role, tone, engine, model, sandbox)
+        }
+    }
+
+    fun uploadBotAvatar(botId: String, mimeType: String, bytes: ByteArray) {
+        saveBot("Could not upload avatar") { api.uploadBotAvatar(it, botId, mimeType, bytes) }
+    }
+
+    private fun saveBot(fallback: String, update: suspend (ServerConfig) -> Entity) {
+        val session = serverSession
+        pendingBotMutations++
+        state.update { it.copy(isSavingBot = true) }
+        withServer(fallback) {
+            try {
+                botMutationMutex.withLock {
+                    val updated = update(it)
+                    if (state.value.entities.any { entity -> entity.id == updated.id }) updateEntity(updated)
+                }
+            } finally {
+                if (serverSession === session) {
+                    pendingBotMutations--
+                    state.update { it.copy(isSavingBot = pendingBotMutations > 0) }
+                }
+            }
+        }
+    }
+
+    fun createGroup(name: String, members: List<String>, subtitle: String = "") {
+        withServer("Could not create group") { config ->
+            val group = api.createGroup(config, name, members, subtitle.takeIf(String::isNotBlank))
+            updateEntity(group)
+            if (isV2 && state.value.conversations.none { it.entityId == group.id }) {
+                api.fetchConversations(config, entityId = group.id).forEach(::upsertConversation)
+            }
+        }
+    }
+
+    fun loadLocalLlmSettings() {
+        if (state.value.isLoadingLocalLlm) return
+        val session = serverSession
+        state.update { it.copy(isLoadingLocalLlm = true) }
+        withServer("Could not load local LLM settings") { config ->
+            try {
+                localLlmSettingsMutex.withLock {
+                    val settings = api.fetchLocalLlmSettings(config)
+                    state.update { it.copy(localLlmSettings = settings) }
+                    val models = api.fetchLocalModels(config)
+                    state.update { it.copy(localModels = models) }
+                }
+            } finally {
+                if (serverSession === session) state.update { it.copy(isLoadingLocalLlm = false) }
+            }
+        }
+    }
+
+    fun saveLocalLlmSettings(preset: String?, baseUrl: String, apiKey: String?) {
+        if (state.value.isSavingLocalLlm) return
+        val session = serverSession
+        state.update { it.copy(isSavingLocalLlm = true) }
+        withServer("Could not save local LLM settings") { config ->
+            try {
+                localLlmSettingsMutex.withLock {
+                    val (settings, models) = api.updateLocalLlmSettingsAndModels(config, preset, baseUrl, apiKey)
+                    state.update { it.copy(localLlmSettings = settings, localModels = models) }
+                }
+            } finally {
+                if (serverSession === session) state.update { it.copy(isSavingLocalLlm = false) }
+            }
+        }
+    }
+
+    fun loadRecentRuns() {
+        if (state.value.isLoadingRecentRuns) return
+        val session = serverSession
+        state.update { it.copy(isLoadingRecentRuns = true) }
+        withServer("Could not load recent runs") {
+            try {
+                val runs = api.fetchRecentRuns(it)
+                state.update { it.copy(recentRuns = runs) }
+            } finally {
+                if (serverSession === session) state.update { it.copy(isLoadingRecentRuns = false) }
+            }
+        }
+    }
+
+    fun searchConversationsRemote(query: String) {
+        remoteSearchJob?.cancel()
+        val clean = query.trim()
+        val config = state.value.serverConfig
+        state.update { it.copy(remoteSearchResults = null, isSearchingRemote = clean.isNotEmpty()) }
+        if (clean.isEmpty()) return
+        remoteSearchJob = viewModelScope.launch(serverSession) {
+            try {
+                delay(300)
+                reportErrors("Could not search conversations") {
+                    val results = api.fetchConversations(config, query = clean)
+                    state.update { it.copy(remoteSearchResults = results) }
+                }
+            } finally {
+                if (coroutineContext.isActive) state.update { it.copy(isSearchingRemote = false) }
+            }
+        }
+    }
+
     fun deleteBot(botId: String) {
         withServer("Could not delete bot") { api.deleteBot(it, botId) }
     }
@@ -297,10 +503,32 @@ class ChatViewModel(
     }
 
     fun saveServerConfig(url: String, token: String, themeMode: ThemeMode) {
+        saveServerConfig(url, token, themeMode, confirmation = null)
+    }
+
+    fun importConnectConfig(raw: String): Boolean {
+        val config = ConnectUriCodec.parseConnectConfig(raw)
+        if (config == null) {
+            state.update { it.copy(snackbarMessage = "无法识别连接配置") }
+            return false
+        }
+        saveServerConfig(config.first, config.second, themeMode = null, confirmation = "已导入连接配置")
+        return true
+    }
+
+    fun exportConnectUri(): String = state.value.serverConfig.let {
+        ConnectUriCodec.buildConnectUri(it.serverUrl, it.apiToken)
+    }
+
+    private fun saveServerConfig(url: String, token: String, themeMode: ThemeMode?, confirmation: String?) {
         saveSettings {
             val previous = state.value.serverConfig
-            val next = previous.copy(serverUrl = normalizeBaseUrl(url), apiToken = token.trim(), themeMode = themeMode)
-            prefs.save(next)
+            val next = previous.copy(
+                serverUrl = normalizeBaseUrl(url),
+                apiToken = token.trim(),
+                themeMode = themeMode ?: previous.themeMode,
+            )
+            snapshotScope = prefs.saveWithSnapshotScope(next)
             if (previous.serverUrl != next.serverUrl || previous.apiToken != next.apiToken) {
                 val previousSession = serverSession
                 serverSession = SupervisorJob(viewModelScope.coroutineContext[Job])
@@ -308,6 +536,7 @@ class ChatViewModel(
                 drafts.clear()
                 runsById.clear()
                 messageLoads.clear()
+                pendingBotMutations = 0
                 lastEventId = null
                 isV2 = false
                 state.update {
@@ -315,10 +544,11 @@ class ChatViewModel(
                         serverConfig = next,
                         healthCheckResult = it.healthCheckResult,
                         isTestingConnection = it.isTestingConnection,
+                        snackbarMessage = confirmation,
                     )
                 }
             } else {
-                state.update { it.copy(serverConfig = next) }
+                state.update { it.copy(serverConfig = next, snackbarMessage = confirmation ?: it.snackbarMessage) }
             }
             reconnect()
         }
@@ -451,13 +681,29 @@ class ChatViewModel(
         snapshot.activeRuns.filter { it.active }.associateByTo(runsById) { it.runId }
         val conversations = snapshot.conversations.sortedWith(conversationOrder)
         val ids = conversations.mapTo(mutableSetOf()) { it.id }
+        val previous = state.value
+        val selected = previous.activeConversationId.takeIf(ids::contains) ?: defaultConversationId(conversations)
+        if (conversations.isNotEmpty()) adoptInitialDraft(selected)
         drafts.keys.retainAll(ids)
+        val previousConversations = previous.conversations.associateBy { it.id }
+        val messages = snapshot.messagesByThread.toMutableMap()
+        conversations.forEach { conversation ->
+            val old = previousConversations[conversation.id]
+            if (old != null && old.createdAt == conversation.createdAt && old.revision == conversation.revision) {
+                val existing = previous.messagesByThread[conversation.id].orEmpty()
+                val fromServer = messages[conversation.id]
+                if (fromServer != null) {
+                    messages[conversation.id] = mergeMessagePage(existing, fromServer)
+                } else if (existing.isNotEmpty()) {
+                    messages[conversation.id] = existing
+                }
+            }
+        }
         state.update {
-            val id = it.activeConversationId.takeIf(ids::contains) ?: defaultConversationId(conversations)
             it.copy(
                 entities = snapshot.entities,
                 conversations = conversations,
-                messagesByThread = snapshot.messagesByThread,
+                messagesByThread = messages,
                 loadedConversations = snapshot.messagesByThread.keys,
                 hasMoreByConversation = emptyMap(),
                 nextCursorByConversation = emptyMap(),
@@ -469,7 +715,7 @@ class ChatViewModel(
                 connectionStatus = ConnectionStatus.CONNECTED,
                 connectionError = null,
                 isLoadingBootstrap = false,
-            ).selecting(id)
+            ).selecting(selected)
         }
     }
 
@@ -486,9 +732,7 @@ class ChatViewModel(
                     val page = api.fetchConversationMessages(config, conversationId, limit = 50, before = before)
                     state.update {
                         val cached = it.messagesByThread[conversationId].orEmpty()
-                        val cachedById = cached.associateBy { message -> message.id }
-                        val fromPage = page.messages.map { message -> cachedById[message.id] ?: message }
-                        val messages = (fromPage + cached).distinctBy { message -> message.id }
+                        val messages = mergeMessagePage(cached, page.messages, reconcileOptimistic = before == null)
                         it.copy(
                             messagesByThread = it.messagesByThread + (conversationId to messages),
                             loadedConversations = it.loadedConversations + conversationId,
@@ -548,9 +792,9 @@ class ChatViewModel(
         }
     }
 
-    private fun updateMessage(threadId: String, message: ChatMessage) {
+    private fun updateMessage(threadId: String, message: ChatMessage, optimisticId: String? = null) {
         state.update {
-            val messages = it.messagesByThread[threadId].orEmpty().upsert(message) { item -> item.id }
+            val messages = reconcileMessage(it.messagesByThread[threadId].orEmpty(), message, optimisticId)
             it.copy(messagesByThread = it.messagesByThread + (threadId to messages))
         }
     }
@@ -653,6 +897,15 @@ class ChatViewModel(
     private fun defaultConversationId(conversations: List<Conversation>): String =
         conversations.firstOrNull { it.id == "chief" }?.id ?: conversations.firstOrNull()?.id ?: "chief"
 
+    private fun adoptInitialDraft(selected: String) {
+        val current = state.value
+        if (current.conversations.isNotEmpty() || current.activeConversationId == selected) return
+        drafts.remove(current.activeConversationId)?.let { drafts[selected] = it }
+    }
+
+    private fun joinDraftText(first: String, second: String): String =
+        listOf(first.trimEnd(), second).filter(String::isNotBlank).joinToString("\n")
+
     private fun ChatUiState.selecting(threadId: String): ChatUiState {
         val draft = drafts[threadId] ?: Draft()
         return copy(
@@ -728,6 +981,6 @@ class ChatViewModelFactory(context: Context) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         require(modelClass == ChatViewModel::class.java) { "Unsupported ViewModel " + modelClass.name }
         @Suppress("UNCHECKED_CAST")
-        return ChatViewModel(ServerPrefsStore(appContext)) as T
+        return ChatViewModel(ServerPrefsStore(appContext), snapshotStore = LocalSnapshotStore(appContext)) as T
     }
 }

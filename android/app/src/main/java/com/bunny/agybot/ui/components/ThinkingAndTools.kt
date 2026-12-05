@@ -71,6 +71,8 @@ import kotlinx.coroutines.delay
 @Composable
 fun LiveRunStreamCard(
     run: RunStatusEvent,
+    mediaUrlBuilder: ((String) -> String)? = null,
+    onImageClick: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAgyColors.current
@@ -169,6 +171,8 @@ fun LiveRunStreamCard(
                 markdown = run.partialText,
                 selectable = false,
                 trailingCursor = true,
+                mediaUrlBuilder = mediaUrlBuilder,
+                onImageClick = onImageClick,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

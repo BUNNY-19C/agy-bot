@@ -2,7 +2,11 @@ package com.bunny.agybot
 
 import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.DeleteConversationResult
+import com.bunny.agybot.data.model.LocalLlmPreset
+import com.bunny.agybot.data.model.LocalLlmSettings
+import com.bunny.agybot.data.model.LocalModelOption
 import com.bunny.agybot.data.model.NotificationSettings
+import com.bunny.agybot.data.model.RecentRunRecord
 import com.bunny.agybot.data.network.AgyJsonParser
 import com.bunny.agybot.data.network.AgySseEvent
 import com.bunny.agybot.data.network.buildAvatarUrl
@@ -17,6 +21,44 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgyJsonParserTest {
+    @Test
+    fun parsesLocalSettingsAndModelCatalogueFromSidecarResponses() {
+        val payload = Json.parseToJsonElement(
+            """
+            {"preset":"ollama","baseUrl":"http://127.0.0.1:11434","hasApiKey":true,"apiKeyMasked":"•••abc",
+              "presets":[{"id":"ollama","label":"Ollama","defaultUrl":"http://127.0.0.1:11434"}],
+              "localLlm":{"ok":true,"preset":"ollama","models":[{"id":"llama3","modelType":"chat","maxModelLen":null}]}}
+            """.trimIndent(),
+        )
+        assertEquals(
+            LocalLlmSettings(
+                "ollama", "http://127.0.0.1:11434", true, "•••abc",
+                listOf(LocalLlmPreset("ollama", "Ollama", "http://127.0.0.1:11434")),
+            ),
+            AgyJsonParser.parseLocalLlmSettings(payload),
+        )
+        val models = Json.parseToJsonElement("""{"ok":true,"models":[{"id":"llama3"},{"id":""},null]}""")
+        assertEquals(listOf(LocalModelOption("llama3")), AgyJsonParser.parseLocalModels(models))
+        assertEquals(emptyList<LocalModelOption>(), AgyJsonParser.parseLocalModels(Json.parseToJsonElement("""{"ok":false,"models":[]}""")))
+    }
+
+    @Test
+    fun parsesRecentRunsUsingDatabaseColumnAliases() {
+        val runs = Json.parseToJsonElement(
+            """
+            {"runs":[{"runId":"run_1","threadId":"conv_3","threadName":"Test","botId":"chief","botName":"Chief",
+              "status":"completed","startedAt":1760000000000,"updatedAt":1760000001000}, {"runId":"invalid"}]}
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf(RecentRunRecord(
+                id = "run_1", threadId = "conv_3", botId = "chief", status = "completed",
+                createdAt = "2025-10-09T08:53:20Z", updatedAt = "2025-10-09T08:53:21Z",
+            )),
+            AgyJsonParser.parseRecentRuns(runs),
+        )
+    }
+
     @Test
     fun parsesV2BootstrapWithConversationsAndReplayCursor() {
         val result = AgyJsonParser.parseBootstrapV2(

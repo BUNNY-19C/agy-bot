@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -37,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
@@ -48,9 +51,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
 import com.bunny.agybot.ui.theme.LocalAgyColors
 import kotlinx.coroutines.delay
 
@@ -59,18 +64,35 @@ private sealed interface MdBlock {
     data class CodeBlock(val language: String, val code: String) : MdBlock
     data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
     data class Quote(val text: String) : MdBlock
-    data class BulletItem(val marker: String, val text: String) : MdBlock
+    data class BulletItem(val marker: String, val text: String, val indentLevel: Int = 0) : MdBlock
+    data class InlineImage(val alt: String, val rawUrl: String) : MdBlock
     data object Divider : MdBlock
     data class Paragraph(val text: String) : MdBlock
 }
 
 private val TABLE_DIVIDER_RE = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+(\\s*:?-+:?\\s*)\\|?$")
+private val IMAGE_LINE_RE = Regex("^!\\[([^\\]]*)\\]\\(([^)\\s]+)(?:\\s+\"[^\"]*\")?\\)$")
+private val HEADING_RE = Regex("^(#{1,4})\\s+(.+)$")
+private val BULLET_RE = Regex("^[-*•]\\s+(.+)$")
+private val ORDERED_RE = Regex("^(\\d+\\.)\\s+(.+)$")
 
 private fun splitTableRow(line: String): List<String> {
     var s = line.trim()
     if (s.startsWith("|")) s = s.substring(1)
     if (s.endsWith("|")) s = s.dropLast(1)
     return s.split("|").map { it.trim() }
+}
+
+private fun countLeadingIndentLevel(line: String): Int {
+    var spaces = 0
+    for (ch in line) {
+        when (ch) {
+            ' ' -> spaces += 1
+            '\t' -> spaces += 2
+            else -> break
+        }
+    }
+    return (spaces / 2).coerceIn(0, 3)
 }
 
 private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
@@ -111,6 +133,18 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
+        // Standalone Markdown image: ![alt](url)
+        val imageMatch = IMAGE_LINE_RE.matchEntire(trimmed)
+        if (imageMatch != null) {
+            flushParagraph()
+            blocks += MdBlock.InlineImage(
+                alt = imageMatch.groupValues[1].trim(),
+                rawUrl = imageMatch.groupValues[2].trim(),
+            )
+            i++
+            continue
+        }
+
         // Markdown table detection: header line with '|' followed by divider line
         if (trimmed.contains("|") && i + 1 < lines.size && TABLE_DIVIDER_RE.matches(lines[i + 1].trim())) {
             flushParagraph()
@@ -136,7 +170,7 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        val headingMatch = Regex("^(#{1,4})\\s+(.+)$").matchEntire(trimmed)
+        val headingMatch = HEADING_RE.matchEntire(trimmed)
         if (headingMatch != null) {
             flushParagraph()
             blocks += MdBlock.Heading(headingMatch.groupValues[1].length, headingMatch.groupValues[2])
@@ -155,18 +189,25 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        val bulletMatch = Regex("^[-*•]\\s+(.+)$").matchEntire(trimmed)
+        val bulletMatch = BULLET_RE.matchEntire(trimmed)
         if (bulletMatch != null) {
             flushParagraph()
-            blocks += MdBlock.BulletItem("•", bulletMatch.groupValues[1])
+            val level = countLeadingIndentLevel(line)
+            val marker = when (level) {
+                0 -> "•"
+                1 -> "◦"
+                else -> "▪"
+            }
+            blocks += MdBlock.BulletItem(marker, bulletMatch.groupValues[1], indentLevel = level)
             i++
             continue
         }
 
-        val orderedMatch = Regex("^(\\d+\\.)\\s+(.+)$").matchEntire(trimmed)
+        val orderedMatch = ORDERED_RE.matchEntire(trimmed)
         if (orderedMatch != null) {
             flushParagraph()
-            blocks += MdBlock.BulletItem(orderedMatch.groupValues[1], orderedMatch.groupValues[2])
+            val level = countLeadingIndentLevel(line)
+            blocks += MdBlock.BulletItem(orderedMatch.groupValues[1], orderedMatch.groupValues[2], indentLevel = level)
             i++
             continue
         }
@@ -195,7 +236,7 @@ private fun parseInlineMarkdown(
                 pushStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 13.5.sp,
+                        fontSize = 13.2.sp,
                         background = codeBg,
                         color = codeColor,
                     )
@@ -280,15 +321,49 @@ private fun parseInlineMarkdown(
     }
 }
 
+private fun resolveMarkdownImageUrl(
+    rawUrl: String,
+    mediaUrlBuilder: ((String) -> String)?,
+): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
+        return trimmed
+    }
+    if (mediaUrlBuilder != null) {
+        return mediaUrlBuilder(trimmed)
+    }
+    return trimmed
+}
+
 @Composable
 fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     selectable: Boolean = true,
     trailingCursor: Boolean = false,
+    mediaUrlBuilder: ((String) -> String)? = null,
+    onImageClick: ((String) -> Unit)? = null,
 ) {
     val colors = LocalAgyColors.current
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+
+    // Throttle re-parsing at ~60ms during high-frequency streaming to eliminate frame drops
+    val blocks: List<MdBlock> = if (trailingCursor) {
+        var parsed by remember { mutableStateOf(parseMarkdownBlocks(markdown)) }
+        var lastParsedAt by remember { mutableLongStateOf(0L) }
+        LaunchedEffect(markdown) {
+            val now = System.currentTimeMillis()
+            val elapsed = now - lastParsedAt
+            if (elapsed < 60L) {
+                delay(60L - elapsed)
+            }
+            parsed = parseMarkdownBlocks(markdown)
+            lastParsedAt = System.currentTimeMillis()
+        }
+        parsed
+    } else {
+        remember(markdown) { parseMarkdownBlocks(markdown) }
+    }
+
     val linkColor = if (colors.isDark) Color(0xFF93C5FD) else Color(0xFF2563EB)
 
     val content: @Composable () -> Unit = {
@@ -324,7 +399,9 @@ fun MarkdownText(
 
                     is MdBlock.BulletItem -> {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = (block.indentLevel * 14).dp),
                             verticalAlignment = Alignment.Top,
                         ) {
                             Text(
@@ -342,13 +419,47 @@ fun MarkdownText(
                         }
                     }
 
+                    is MdBlock.InlineImage -> {
+                        val resolved = remember(block.rawUrl, mediaUrlBuilder) {
+                            resolveMarkdownImageUrl(block.rawUrl, mediaUrlBuilder)
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(colors.surface)
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(16.dp))
+                                .clickable(enabled = onImageClick != null) { onImageClick?.invoke(resolved) },
+                        ) {
+                            AsyncImage(
+                                model = resolved,
+                                contentDescription = block.alt.ifBlank { "图片" },
+                                contentScale = ContentScale.FillWidth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 120.dp, max = 340.dp),
+                            )
+                            if (block.alt.isNotBlank()) {
+                                Text(
+                                    text = block.alt,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                    }
+
                     is MdBlock.Quote -> {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(colors.surface)
-                                .padding(vertical = 8.dp, horizontal = 12.dp),
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(12.dp))
+                                .padding(vertical = 9.dp, horizontal = 12.dp),
                         ) {
                             Box(
                                 modifier = Modifier

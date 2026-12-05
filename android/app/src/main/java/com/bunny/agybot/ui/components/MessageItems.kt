@@ -53,8 +53,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -100,7 +103,21 @@ fun AgySparkMark(
 
     Canvas(modifier = Modifier.size(size)) {
         val center = Offset(this.size.width / 2f, this.size.height / 2f)
-        val r = this.size.minDimension * 0.38f
+        val r = this.size.minDimension * 0.37f
+        if (animate) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        colors.accentGlow.copy(alpha = if (colors.isDark) 0.15f * pulse else 0.10f * pulse),
+                        Color.Transparent,
+                    ),
+                    center = center,
+                    radius = this.size.minDimension * 0.62f,
+                ),
+                radius = this.size.minDimension * 0.62f,
+                center = center,
+            )
+        }
         drawCircle(
             color = colors.border,
             radius = r,
@@ -253,7 +270,7 @@ fun EmptyWelcomeStage(
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = "未连接到服务端 · 点此配置 Tailscale / 本机地址",
+                    text = "未连接到服务端 · 点此配置新加坡直连 / 本机地址",
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.statusError,
                 )
@@ -286,12 +303,22 @@ fun EmptyWelcomeStage(
                                 .padding(horizontal = 14.dp, vertical = 13.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Icon(
-                                imageVector = item.icon,
-                                contentDescription = null,
-                                tint = colors.textSecondary,
-                                modifier = Modifier.size(17.dp),
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.chipBg)
+                                    .border(1.dp, colors.borderSubtle, RoundedCornerShape(10.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = item.icon,
+                                    contentDescription = null,
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Spacer(Modifier.height(2.dp))
                             Text(
                                 text = item.title,
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -330,10 +357,13 @@ fun UserMessageRow(
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     val attachments = message.meta?.attachments.orEmpty()
+    val isOptimistic = message.id.startsWith("optimistic_")
     var menuExpanded by remember(message.id) { mutableStateOf(false) }
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .alpha(if (isOptimistic) 0.78f else 1f),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -420,6 +450,25 @@ fun UserMessageRow(
                 }
             }
         }
+
+        if (isOptimistic) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.padding(end = 4.dp),
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 1.4.dp,
+                    color = colors.textMuted,
+                    modifier = Modifier.size(10.dp),
+                )
+                Text(
+                    text = "发送中…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted,
+                )
+            }
+        }
     }
 }
 
@@ -485,6 +534,8 @@ fun AssistantMessageRow(
     message: ChatMessage,
     senderName: String?,
     showSenderHeader: Boolean,
+    mediaUrlBuilder: ((String) -> String)? = null,
+    onImageClick: ((String) -> Unit)? = null,
     onRegenerate: (() -> Unit)? = null,
     onResetSession: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -545,6 +596,8 @@ fun AssistantMessageRow(
             MarkdownText(
                 markdown = message.text,
                 selectable = true,
+                mediaUrlBuilder = mediaUrlBuilder,
+                onImageClick = onImageClick,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

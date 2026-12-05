@@ -6,6 +6,9 @@ import com.bunny.agybot.data.model.ChatMessage
 import com.bunny.agybot.data.model.Conversation
 import com.bunny.agybot.data.model.DeleteConversationResult
 import com.bunny.agybot.data.model.Entity
+import com.bunny.agybot.data.model.LocalLlmPreset
+import com.bunny.agybot.data.model.LocalLlmSettings
+import com.bunny.agybot.data.model.LocalModelOption
 import com.bunny.agybot.data.model.MessageAttachment
 import com.bunny.agybot.data.model.MessageMeta
 import com.bunny.agybot.data.model.MessagePage
@@ -14,9 +17,11 @@ import com.bunny.agybot.data.model.PermissionOption
 import com.bunny.agybot.data.model.PermissionRequest
 import com.bunny.agybot.data.model.PermissionToolCall
 import com.bunny.agybot.data.model.ReasoningMeta
+import com.bunny.agybot.data.model.RecentRunRecord
 import com.bunny.agybot.data.model.RunStatusEvent
 import com.bunny.agybot.data.model.ToolCallItem
 import com.bunny.agybot.data.model.TraceStep
+import java.time.Instant
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -108,6 +113,48 @@ object AgyJsonParser {
         )
     }
 
+    fun parseLocalLlmSettings(element: JsonElement?): LocalLlmSettings? {
+        val obj = element as? JsonObject ?: return null
+        return LocalLlmSettings(
+            preset = obj.text("preset", "custom"),
+            baseUrl = obj.text("baseUrl"),
+            hasApiKey = obj.bool("hasApiKey"),
+            apiKeyMasked = obj.text("apiKeyMasked"),
+            presets = obj["presets"].items().mapNotNull { item ->
+                val preset = item as? JsonObject ?: return@mapNotNull null
+                val id = preset.text("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
+                LocalLlmPreset(id, preset.text("label", id), preset.text("defaultUrl"))
+            },
+        )
+    }
+
+    fun parseLocalModels(element: JsonElement?): List<LocalModelOption> =
+        (element as? JsonObject)?.get("models").items().mapNotNull { item ->
+            val model = item as? JsonObject ?: return@mapNotNull null
+            val id = model.text("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            LocalModelOption(id, model.text("label", id))
+        }
+
+    fun parseRecentRuns(element: JsonElement?): List<RecentRunRecord> =
+        (element as? JsonObject)?.get("runs").items().mapNotNull { item ->
+            val run = item as? JsonObject ?: return@mapNotNull null
+            val id = run.text("runId").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val threadId = run.text("threadId").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            RecentRunRecord(
+                id = id,
+                threadId = threadId,
+                botId = run.string("botId"),
+                status = run.text("status"),
+                summary = run.text("summary"),
+                error = run.string("error"),
+                createdAt = run.timestamp("startedAt"),
+                updatedAt = run.timestamp("updatedAt"),
+            )
+        }
+
+    private fun JsonObject.timestamp(key: String): String =
+        long(key)?.let { Instant.ofEpochMilli(it).toString() } ?: text(key)
+
     fun parseMessagePage(raw: String, fallbackConversationId: String): MessagePage =
         parseMessagePage(readObject(raw) ?: emptyObject, fallbackConversationId)
 
@@ -178,7 +225,7 @@ object AgyJsonParser {
     }
 
     internal fun responseEntity(payload: JsonObject): Entity? =
-        parseEntity(payload["entity"]) ?: parseEntity(payload["bot"])
+        parseEntity(payload["entity"]) ?: parseEntity(payload["bot"]) ?: parseEntity(payload["group"])
 
     private fun parseEntity(item: JsonElement?): Entity? {
         val obj = item as? JsonObject ?: return null

@@ -1,8 +1,12 @@
 package com.bunny.agybot.ui
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -86,14 +90,17 @@ import com.bunny.agybot.data.model.Entity
 import com.bunny.agybot.state.ChatViewModel
 import com.bunny.agybot.ui.components.AgyDrawerContent
 import com.bunny.agybot.ui.components.AssistantMessageRow
+import com.bunny.agybot.ui.components.BotProfileEditorSheet
 import com.bunny.agybot.ui.components.ConfirmActionDialog
 import com.bunny.agybot.ui.components.CreateBotDialog
+import com.bunny.agybot.ui.components.CreateGroupDialog
 import com.bunny.agybot.ui.components.EmptyWelcomeStage
 import com.bunny.agybot.ui.components.FloatingComposer
 import com.bunny.agybot.ui.components.ImageLightboxDialog
 import com.bunny.agybot.ui.components.LiveRunStreamCard
 import com.bunny.agybot.ui.components.ModelAndThreadSheet
 import com.bunny.agybot.ui.components.PermissionApprovalCard
+import com.bunny.agybot.ui.components.RecentRunsSheet
 import com.bunny.agybot.ui.components.RenameConversationDialog
 import com.bunny.agybot.ui.components.ServerSettingsSheet
 import com.bunny.agybot.ui.components.UserMessageRow
@@ -137,6 +144,9 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
     var showModelSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showCreateBotDialog by remember { mutableStateOf(false) }
+    var showCreateGroupDialog by remember { mutableStateOf(false) }
+    var showRecentRunsSheet by remember { mutableStateOf(false) }
+    var editingBotId by remember { mutableStateOf<String?>(null) }
     var renamingConversation by remember { mutableStateOf<Conversation?>(null) }
     var pendingConfirm by remember { mutableStateOf<PendingDestructiveAction?>(null) }
     var lightboxUrl by remember { mutableStateOf<String?>(null) }
@@ -180,6 +190,50 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
         contract = ActivityResultContracts.OpenDocument(),
         onResult = ::handlePickedUri,
     )
+    val avatarPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+        onResult = { uri ->
+            val targetBotId = editingBotId
+            if (uri != null && !targetBotId.isNullOrBlank()) {
+                scope.launch {
+                    val payload = withContext(Dispatchers.IO) { readUriBytes(context, uri) }
+                    if (payload != null) {
+                        viewModel.uploadBotAvatar(targetBotId, payload.mimeType, payload.bytes)
+                    }
+                }
+            }
+        },
+    )
+    val speechLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+        onResult = { result ->
+            if (result.resultCode == Activity.RESULT_OK) {
+                val spoken = result.data
+                    ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (spoken.isNotBlank()) {
+                    val existing = uiState.composerText
+                    val merged = if (existing.isBlank()) spoken else "$existing $spoken"
+                    viewModel.updateComposerText(merged)
+                }
+            }
+        },
+    )
+
+    fun launchVoiceInput() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "请说出你的问题…")
+        }
+        try {
+            speechLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            scope.launch { snackbarHostState.showSnackbar("当前设备未安装系统语音识别服务") }
+        }
+    }
 
     val messages = uiState.activeMessages
     val activeRun = uiState.activeRun
@@ -215,11 +269,15 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
             AgyDrawerContent(
                 entities = uiState.entities,
                 conversations = uiState.conversations,
+                remoteSearchResults = uiState.remoteSearchResults,
+                isSearchingRemote = uiState.isSearchingRemote,
+                activeRunsCount = uiState.activeRunsByThread.size,
                 activeConversationId = uiState.activeConversationId,
                 activeEntityId = activeEntity?.id,
                 serverConfig = uiState.serverConfig,
                 connectionStatus = uiState.connectionStatus,
                 avatarUrlBuilder = viewModel::buildAvatarUrl,
+                onSearchRemote = viewModel::searchConversationsRemote,
                 onSelectConversation = { id ->
                     viewModel.selectConversation(id)
                     scope.launch { drawerState.close() }
@@ -239,6 +297,14 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
                     scope.launch { drawerState.close() }
                     showCreateBotDialog = true
                 },
+                onOpenCreateGroup = {
+                    scope.launch { drawerState.close() }
+                    showCreateGroupDialog = true
+                },
+                onOpenRecentRuns = {
+                    scope.launch { drawerState.close() }
+                    showRecentRunsSheet = true
+                },
                 onOpenSettings = {
                     scope.launch { drawerState.close() }
                     showSettingsSheet = true
@@ -255,6 +321,7 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
                         activeEntity = activeEntity,
                         activeConversation = activeConversation,
                         connectionStatus = uiState.connectionStatus,
+                        isRunning = activeRun != null,
                         totalOtherUnread = uiState.totalOtherUnread,
                         onOpenDrawer = {
                             focusManager.clearFocus()
@@ -415,6 +482,7 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
                         onTextChange = viewModel::updateComposerText,
                         onSend = viewModel::sendMessage,
                         onCancelRun = viewModel::cancelActiveRun,
+                        onVoiceInput = ::launchVoiceInput,
                         onPickImage = {
                             imagePicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -561,6 +629,8 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
                                         message = msg,
                                         senderName = sender,
                                         showSenderHeader = isGroup || (msg.senderId != null && msg.senderId != activeEntity?.id),
+                                        mediaUrlBuilder = viewModel::buildMediaUrl,
+                                        onImageClick = { lightboxUrl = it },
                                         onRegenerate = prevUserPrompt?.let { prompt ->
                                             { viewModel.sendQuickPrompt(prompt) }
                                         },
@@ -571,7 +641,11 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
 
                             if (activeRun != null) {
                                 item(key = "live_run_${activeRun.runId}") {
-                                    LiveRunStreamCard(run = activeRun)
+                                    LiveRunStreamCard(
+                                        run = activeRun,
+                                        mediaUrlBuilder = viewModel::buildMediaUrl,
+                                        onImageClick = { lightboxUrl = it },
+                                    )
                                 }
                             }
 
@@ -636,7 +710,9 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
             activeEntity = activeEntity,
             activeConversation = activeConversation,
             acpModels = uiState.acpModels,
+            localModels = uiState.localModels,
             onSwitchModel = viewModel::switchModel,
+            onOpenEditBot = { bot -> editingBotId = bot.id },
             onRenameConversation = {
                 if (activeConversation != null) {
                     renamingConversation = activeConversation
@@ -661,6 +737,38 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
         )
     }
 
+    val editingBot = editingBotId?.let { id -> entitiesById[id] }
+    if (editingBot != null) {
+        BotProfileEditorSheet(
+            entity = editingBot,
+            acpModels = uiState.acpModels,
+            localModels = uiState.localModels,
+            isSaving = uiState.isSavingBot,
+            avatarUrlBuilder = viewModel::buildAvatarUrl,
+            onLoadLocalModels = viewModel::loadLocalLlmSettings,
+            onPickAvatar = {
+                avatarPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onSave = { name, role, tone, engine, model, sandbox ->
+                viewModel.updateBotProfile(editingBot.id, name, role, tone, engine, model, sandbox)
+            },
+            onDismiss = { editingBotId = null },
+        )
+    }
+
+    if (showRecentRunsSheet) {
+        RecentRunsSheet(
+            runs = uiState.recentRuns,
+            entities = uiState.entities,
+            isLoading = uiState.isLoadingRecentRuns,
+            onRefresh = viewModel::loadRecentRuns,
+            onJumpToThread = viewModel::selectConversation,
+            onDismiss = { showRecentRunsSheet = false },
+        )
+    }
+
     if (showSettingsSheet) {
         ServerSettingsSheet(
             config = uiState.serverConfig,
@@ -668,9 +776,17 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
             isTesting = uiState.isTestingConnection,
             notificationSettings = uiState.notificationSettings,
             isSavingNotifications = uiState.isSavingNotifications,
+            localLlmSettings = uiState.localLlmSettings,
+            localModels = uiState.localModels,
+            isLoadingLocalLlm = uiState.isLoadingLocalLlm,
+            isSavingLocalLlm = uiState.isSavingLocalLlm,
             onLoadNotificationSettings = viewModel::loadNotificationSettings,
+            onLoadLocalLlmSettings = viewModel::loadLocalLlmSettings,
             onTestConnection = viewModel::testConnection,
             onSaveServer = viewModel::saveServerConfig,
+            onImportConnectConfig = viewModel::importConnectConfig,
+            onExportConnectUri = viewModel::exportConnectUri,
+            onSaveLocalLlmSettings = viewModel::saveLocalLlmSettings,
             onSaveNotifications = viewModel::saveNotificationSettings,
             onDismiss = { showSettingsSheet = false },
         )
@@ -680,6 +796,14 @@ private fun AgyMainShell(viewModel: ChatViewModel) {
         CreateBotDialog(
             onCreate = { name, role -> viewModel.createBot(name, role, null) },
             onDismiss = { showCreateBotDialog = false },
+        )
+    }
+
+    if (showCreateGroupDialog) {
+        CreateGroupDialog(
+            entities = uiState.entities,
+            onCreate = { name, members, subtitle -> viewModel.createGroup(name, members, subtitle) },
+            onDismiss = { showCreateGroupDialog = false },
         )
     }
 
@@ -738,6 +862,7 @@ private fun GrokMinimalTopBar(
     activeEntity: Entity?,
     activeConversation: Conversation?,
     connectionStatus: ConnectionStatus,
+    isRunning: Boolean,
     totalOtherUnread: Int,
     onOpenDrawer: () -> Unit,
     onOpenModelSheet: () -> Unit,
@@ -745,10 +870,11 @@ private fun GrokMinimalTopBar(
     onOpenSettings: () -> Unit,
 ) {
     val colors = LocalAgyColors.current
-    val statusColor = when (connectionStatus) {
-        ConnectionStatus.CONNECTED -> colors.statusOnline
-        ConnectionStatus.CONNECTING -> colors.statusWorking
-        ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR -> colors.statusError
+    val statusColor = when {
+        isRunning -> colors.statusWorking
+        connectionStatus == ConnectionStatus.CONNECTED -> colors.statusOnline
+        connectionStatus == ConnectionStatus.CONNECTING -> colors.statusWorking
+        else -> colors.statusError
     }
 
     val entityName = activeEntity?.name?.ifBlank { "Chief" } ?: "Chief"
